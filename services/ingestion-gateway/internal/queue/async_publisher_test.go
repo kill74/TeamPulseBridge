@@ -342,7 +342,7 @@ func TestAsyncPublisherDLQGetsFreshContext(t *testing.T) {
 
 	select {
 	case got := <-seen:
-		assert.NoError(t, got.err, "OnDLQ context must not be expired")
+		require.NoError(t, got.err, "OnDLQ context must not be expired")
 		assert.True(t, got.hasDeadline, "OnDLQ context should carry a fresh deadline")
 	case <-time.After(10 * time.Second):
 		t.Fatal("OnDLQ was not called")
