@@ -39,6 +39,7 @@ spec:
       labels:
         app.kubernetes.io/name: ingestion-gateway
     spec:
+      terminationGracePeriodSeconds: 90
       serviceAccountName: ingestion-gateway
       affinity:
         podAntiAffinity:
@@ -73,7 +74,7 @@ spec:
               mountPath: /app/data
           startupProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: http
             initialDelaySeconds: 2
             periodSeconds: 3
@@ -85,11 +86,11 @@ spec:
               port: http
             initialDelaySeconds: 0
             periodSeconds: 10
-            timeoutSeconds: 2
+            timeoutSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: http
             initialDelaySeconds: 0
             periodSeconds: 10

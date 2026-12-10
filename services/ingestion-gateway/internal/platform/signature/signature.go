@@ -12,6 +12,13 @@ import (
 )
 
 func ValidateSlack(secret, timestamp, body, providedSignature string, now time.Time, maxSkew time.Duration) error {
+	return ValidateSlackBytes(secret, timestamp, []byte(body), providedSignature, now, maxSkew)
+}
+
+// ValidateSlackBytes is ValidateSlack for callers that already hold the
+// body as []byte (the webhook hot path), avoiding a string(body) copy
+// plus a []byte(body) copy inside the HMAC write.
+func ValidateSlackBytes(secret, timestamp string, body []byte, providedSignature string, now time.Time, maxSkew time.Duration) error {
 	if secret == "" {
 		return fmt.Errorf("slack signing secret is not configured")
 	}
@@ -34,7 +41,7 @@ func ValidateSlack(secret, timestamp, body, providedSignature string, now time.T
 	_, _ = mac.Write([]byte("v0:"))
 	_, _ = mac.Write([]byte(timestamp))
 	_, _ = mac.Write([]byte(":"))
-	_, _ = mac.Write([]byte(body))
+	_, _ = mac.Write(body)
 	expectedMAC := mac.Sum(nil)
 
 	trimmed := strings.TrimSpace(providedSignature)

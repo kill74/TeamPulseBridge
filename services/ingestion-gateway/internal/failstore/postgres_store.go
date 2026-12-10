@@ -24,7 +24,7 @@ func NewPostgresStore(pool *pgxpool.Pool) (*PostgresStore, error) {
 
 	query := `
 		CREATE TABLE IF NOT EXISTS failed_events (
-			event_id VARCHAR(64) PRIMARY KEY,
+			event_id VARCHAR(256) PRIMARY KEY,
 			source VARCHAR(255) NOT NULL,
 			reason TEXT NOT NULL,
 			payload_hash VARCHAR(64) NOT NULL,
@@ -39,6 +39,15 @@ func NewPostgresStore(pool *pgxpool.Pool) (*PostgresStore, error) {
 	`
 	if _, err := pool.Exec(ctx, query); err != nil {
 		return nil, fmt.Errorf("create failstore tables: %w", err)
+	}
+
+	// Widen event_id on pre-existing databases (CREATE TABLE IF NOT
+	// EXISTS above is a no-op there): fallback IDs are source_<sha256>
+	// and provider delivery IDs can exceed VARCHAR(64). ALTER to the
+	// same or a wider type succeeds as a no-op in Postgres, so this is
+	// idempotent; surface failures instead of silently keeping 64.
+	if _, err := pool.Exec(ctx, `ALTER TABLE failed_events ALTER COLUMN event_id TYPE VARCHAR(256)`); err != nil {
+		return nil, fmt.Errorf("widen failed_events.event_id: %w", err)
 	}
 
 	return &PostgresStore{
@@ -146,7 +155,10 @@ func (s *PostgresStore) Delete(ctx context.Context, eventID string) error {
 }
 
 func (s *PostgresStore) UpdateRetryCount(ctx context.Context, eventID string, retryCount int) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE failed_events SET retry_count = $1 WHERE event_id = $2`, retryCount, eventID)
+	// Also refresh failed_at to NOW(): the retry scheduler measures backoff
+	// since the last attempt (time.Since(FailedAt)), so leaving the original
+	// failure time would make every retry immediately eligible again.
+	tag, err := s.pool.Exec(ctx, `UPDATE failed_events SET retry_count = $1, failed_at = NOW() WHERE event_id = $2`, retryCount, eventID)
 	if err != nil {
 		return fmt.Errorf("update retry count in postgres: %w", err)
 	}

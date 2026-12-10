@@ -71,6 +71,12 @@ func (cb *CircuitBreaker) Allow() bool {
 func (cb *CircuitBreaker) RecordSuccess() {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
+	if cb.state == "open" {
+		// Straggler success from a request admitted before the breaker
+		// opened: it must not close an OPEN breaker.
+		return
+	}
+	// Half-open probe success closes the breaker; closed stays closed.
 	cb.failures = 0
 	cb.successes++
 	cb.state = "closed"
@@ -99,18 +105,25 @@ func (cb *CircuitBreaker) Close() error {
 	return nil
 }
 
-func Execute[T any](ctx context.Context, cb *CircuitBreaker, fn func(ctx context.Context) (T, error)) (T, error) {
+func Execute[T any](ctx context.Context, cb *CircuitBreaker, fn func(ctx context.Context) (T, error)) (res T, err error) {
 	if !cb.Allow() {
-		var zero T
-		return zero, ErrCircuitOpen
+		return res, ErrCircuitOpen
 	}
 
-	res, err := fn(ctx)
-	if err != nil {
-		cb.RecordFailure()
-		return res, err
-	}
+	// Defer-based recording so a panic in fn is recorded as a failure
+	// (resolving any half-open probe) and then re-panics.
+	defer func() {
+		if r := recover(); r != nil {
+			cb.RecordFailure()
+			panic(r)
+		}
+		if err != nil {
+			cb.RecordFailure()
+		} else {
+			cb.RecordSuccess()
+		}
+	}()
 
-	cb.RecordSuccess()
-	return res, nil
+	res, err = fn(ctx)
+	return res, err
 }

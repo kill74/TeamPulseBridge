@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync/atomic"
-	"time"
 
 	"cloud.google.com/go/pubsub/v2"
 
@@ -99,15 +98,9 @@ func (c *Consumer) handleMessage(ctx context.Context, msg *pubsub.Message) {
 		c.nacked.Add(1)
 		// Nack immediately without sleeping: sleeping here blocks the Pub/Sub
 		// receive callback goroutine (head-of-line blocking + lease expiry).
-		// Redelivery backoff is handled by the subscription retry policy.
-		backoff := 100 * time.Millisecond
-		if msg.DeliveryAttempt != nil && *msg.DeliveryAttempt > 1 {
-			backoff = time.Duration(*msg.DeliveryAttempt) * 200 * time.Millisecond
-			if backoff > 5*time.Second {
-				backoff = 5 * time.Second
-			}
-		}
-		c.logger.Error("failed to store webhook event", "message_id", msg.ID, "source", envelope.Source, "error", err, "backoff_ms", backoff.Milliseconds())
+		// Redelivery backoff is handled by the subscription retry policy, so
+		// there is no consumer-side backoff to compute or log.
+		c.logger.Error("failed to store webhook event", "message_id", msg.ID, "source", envelope.Source, "error", err)
 		msg.Nack()
 		return
 	}

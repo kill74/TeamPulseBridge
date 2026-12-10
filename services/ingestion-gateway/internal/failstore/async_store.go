@@ -44,6 +44,15 @@ type AsyncStore struct {
 	closed    atomic.Bool
 	closeCh   chan struct{}
 	closeOnce sync.Once
+	// done is closed when run() exits (after draining), so Close can wait
+	// for every buffered record to be persisted instead of returning while
+	// the worker is still flushing.
+	done chan struct{}
+	// mu guards the enqueue path against Close: Save holds RLock during
+	// its closed-check + non-blocking send, Close takes Lock to set closed
+	// and signal shutdown. Without this, a Save racing Close could enqueue
+	// after run() had drained and exited, stranding the record forever.
+	mu sync.RWMutex
 }
 
 type asyncSaveReq struct {
@@ -64,7 +73,7 @@ func NewAsyncStore(inner Store, buffer int) *AsyncStore {
 	if buffer <= 0 {
 		buffer = 512
 	}
-	a := &AsyncStore{inner: inner, ch: make(chan asyncSaveReq, buffer), closeCh: make(chan struct{})}
+	a := &AsyncStore{inner: inner, ch: make(chan asyncSaveReq, buffer), closeCh: make(chan struct{}), done: make(chan struct{})}
 	go a.run()
 	return a
 }
@@ -73,17 +82,24 @@ func NewAsyncStore(inner Store, buffer int) *AsyncStore {
 // Saves after Close fall back to synchronous inner.Save.
 func (a *AsyncStore) Close() {
 	a.closeOnce.Do(func() {
+		a.mu.Lock()
 		a.closed.Store(true)
 		close(a.closeCh)
+		a.mu.Unlock()
+		<-a.done
 	})
 }
 
 func (a *AsyncStore) persist(req asyncSaveReq) {
-	// Detach from request cancellation but preserve values (trace IDs).
+	// Detach from request cancellation but preserve values (trace IDs),
+	// and bound the write so a hung inner store cannot stall drain-on-close
+	// (or leak the worker) forever.
 	persistCtx := context.Background()
 	if req.ctx != nil {
 		persistCtx = context.WithoutCancel(req.ctx)
 	}
+	persistCtx, cancel := context.WithTimeout(persistCtx, 10*time.Second)
+	defer cancel()
 	rec, err := a.inner.Save(persistCtx, req.in)
 	// Non-blocking reply; request may have gone away.
 	select {
@@ -93,6 +109,7 @@ func (a *AsyncStore) persist(req asyncSaveReq) {
 }
 
 func (a *AsyncStore) run() {
+	defer close(a.done)
 	for {
 		select {
 		case req, ok := <-a.ch:
@@ -122,20 +139,27 @@ func (a *AsyncStore) Save(ctx context.Context, in SaveInput) (FailedEvent, error
 	if storeutil.IsNil(a) || storeutil.IsNil(a.inner) {
 		return FailedEvent{}, unavailableError("save failed event")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resCh := make(chan asyncSaveResult, 1)
+	req := asyncSaveReq{ctx: ctx, in: in, result: resCh}
+	// Hold RLock across the closed-check and the non-blocking send so Close
+	// (Lock) cannot signal shutdown in between and strand this record in a
+	// queue nobody drains. The lock is released before waiting on the
+	// result, so Close is never blocked by an in-flight Save's latency.
+	a.mu.RLock()
 	if a.closed.Load() {
+		a.mu.RUnlock()
 		rec, err := a.inner.Save(ctx, in)
 		if err != nil {
 			return rec, fmt.Errorf("sync save failed event: %w", err)
 		}
 		return rec, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	resCh := make(chan asyncSaveResult, 1)
-	req := asyncSaveReq{ctx: ctx, in: in, result: resCh}
 	select {
 	case a.ch <- req:
+		a.mu.RUnlock()
 		select {
 		case res := <-resCh:
 			return res.record, res.err
@@ -150,6 +174,7 @@ func (a *AsyncStore) Save(ctx context.Context, in SaveInput) (FailedEvent, error
 		}
 	default:
 		a.dropped.Add(1)
+		a.mu.RUnlock()
 		return FailedEvent{}, fmt.Errorf("%w: failed-event %s/%s", ErrAsyncDropped, in.Source, in.EventID)
 	}
 }

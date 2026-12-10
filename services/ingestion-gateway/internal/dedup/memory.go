@@ -1,7 +1,6 @@
 package dedup
 
 import (
-	"hash/fnv"
 	"sync"
 	"time"
 )
@@ -21,23 +20,24 @@ type Memory struct {
 	shards   [memoryShards]*memoryShard
 	stop     chan struct{}
 	stopOnce sync.Once
-	// maxEntries caps memory under key-flood; 0 = unbounded (back-compat).
-	maxEntries int
 }
 
 func NewMemory(enabled bool, ttl time.Duration) *Memory {
-	return NewMemoryWithCap(enabled, ttl, 200000)
+	return NewMemoryWithCap(enabled, ttl, 0)
 }
 
-func NewMemoryWithCap(enabled bool, ttl time.Duration, maxEntries int) *Memory {
+// NewMemoryWithCap keeps its historical signature for callers, but the
+// maxEntries argument is intentionally ignored: the previous behaviour
+// evicted arbitrary (unexpired) entries once a shard overflowed, which
+// silently let duplicates through. Entries now live until their TTL.
+func NewMemoryWithCap(enabled bool, ttl time.Duration, _ int) *Memory {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
 	m := &Memory{
-		enabled:    enabled,
-		ttl:        ttl,
-		stop:       make(chan struct{}),
-		maxEntries: maxEntries,
+		enabled: enabled,
+		ttl:     ttl,
+		stop:    make(chan struct{}),
 	}
 	for i := range m.shards {
 		m.shards[i] = &memoryShard{seen: make(map[string]time.Time)}
@@ -60,34 +60,32 @@ func (m *Memory) periodicCleanup() {
 }
 
 func (m *Memory) shardFor(key string) *memoryShard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return m.shards[h.Sum32()%memoryShards]
+	// Inline FNV-1a 32: hash/fnv heap-allocates and Write([]byte(key)) copies.
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return m.shards[h%memoryShards]
 }
 
 func (m *Memory) cleanupExpired() {
 	now := time.Now().UTC()
-	// Incremental: clean one shard per tick rotation would be ideal; full sweep
-	// here is still cheap because each shard lock is held independently.
+	// Delete ONLY expired entries. The previous opportunistic cap dropped
+	// arbitrary unexpired entries once a shard exceeded a size threshold
+	// (map iteration order = random victims), so a flood of distinct keys
+	// could evict a live key and let its duplicate through within the TTL.
+	// Memory is instead bounded by the TTL window: entries cannot outlive
+	// ttl, and periodicCleanup sweeps every ttl/2.
 	for _, sh := range m.shards {
 		sh.mu.Lock()
 		for k, ts := range sh.seen {
 			if !ts.After(now) {
 				delete(sh.seen, k)
-			}
-		}
-		// Opportunistic cap: drop oldest-expired overflow without growing unbounded.
-		if m.maxEntries > 0 {
-			perShard := m.maxEntries / memoryShards
-			if len(sh.seen) > perShard*2 {
-				n := 0
-				for k := range sh.seen {
-					delete(sh.seen, k)
-					n++
-					if n > perShard {
-						break
-					}
-				}
 			}
 		}
 		sh.mu.Unlock()

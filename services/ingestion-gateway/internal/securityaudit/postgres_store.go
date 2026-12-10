@@ -27,8 +27,8 @@ func NewPostgresStore(pool *pgxpool.Pool) (*PostgresStore, error) {
 			reason TEXT NOT NULL,
 			path TEXT NOT NULL,
 			http_status INT NOT NULL,
-			request_id VARCHAR(64) NOT NULL,
-			actor VARCHAR(255) NOT NULL,
+			request_id VARCHAR(128) NOT NULL,
+			actor VARCHAR(512) NOT NULL,
 			client_ip VARCHAR(255) NOT NULL,
 			occurred_at TIMESTAMP WITH TIME ZONE NOT NULL
 		);
@@ -38,6 +38,20 @@ func NewPostgresStore(pool *pgxpool.Pool) (*PostgresStore, error) {
 	`
 	if _, err := pool.Exec(ctx, query); err != nil {
 		return nil, fmt.Errorf("create security audit tables: %w", err)
+	}
+
+	// Widen columns on pre-existing databases (CREATE TABLE IF NOT EXISTS
+	// above is a no-op there): request IDs and actor identities (JWT email
+	// / ip: fallbacks) outgrew VARCHAR(64)/VARCHAR(255). ALTER to the same
+	// or a wider type succeeds as a no-op in Postgres, so this is
+	// idempotent; surface failures instead of silently keeping 64/255.
+	for _, alter := range []string{
+		`ALTER TABLE security_audit ALTER COLUMN request_id TYPE VARCHAR(128)`,
+		`ALTER TABLE security_audit ALTER COLUMN actor TYPE VARCHAR(512)`,
+	} {
+		if _, err := pool.Exec(ctx, alter); err != nil {
+			return nil, fmt.Errorf("widen security_audit columns: %w", err)
+		}
 	}
 
 	return &PostgresStore{

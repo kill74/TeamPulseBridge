@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eventstore
+  labels:
+    app.kubernetes.io/name: eventstore
+    app.kubernetes.io/component: eventstore
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: eventstore
+      app.kubernetes.io/component: eventstore
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: eventstore
+        app.kubernetes.io/component: eventstore
+    spec:
+      terminationGracePeriodSeconds: 90
+      serviceAccountName: ingestion-gateway
+      containers:
+        - name: eventstore
+          image: ghcr.io/kill74/teampulse-ingestion-gateway:latest
+          imagePullPolicy: IfNotPresent
+          # The image ENTRYPOINT is /app/ingestion-gateway; command overrides it.
+          command:
+            - /app/eventstore
+          envFrom:
+            - configMapRef:
+                name: ingestion-gateway-config
+            - secretRef:
+                name: ingestion-gateway-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault

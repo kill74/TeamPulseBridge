@@ -6,6 +6,7 @@ resources:
   - secret.yaml
   - analysis-templates.yaml
   - rollout.yaml
+  - eventstore-rollout.yaml
   - service.yaml
   - hpa.yaml
   - pdb.yaml

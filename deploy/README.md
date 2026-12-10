@@ -12,6 +12,15 @@ If `services/` is about what we build, `deploy/` is about how we ship and operat
 - `gitops/`: Argo CD application definitions and bootstrap manifests
 - `monitoring/`: Prometheus and Grafana configuration used for observability
 
+## Prerequisites
+
+These manifests do not provide every runtime dependency. Redis, PostgreSQL,
+Pub/Sub, and the `eventstore` workload's backing services are external
+prerequisites that must be provisioned separately. `k8s/base/secret.yaml`
+contains placeholder (`replace-me`) values only — in real deployments,
+replace them via external-secrets/Vault (for example an `ExternalSecret`)
+and do not commit real secret values.
+
 ## How To Think About This Folder
 
 ```mermaid

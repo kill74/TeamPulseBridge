@@ -152,11 +152,14 @@ func newPubSubClientWithRetry(ctx context.Context, projectID string, logger *slo
 
 func loadConfig() runtimeConfig {
 	return runtimeConfig{
-		DatabaseURL:            os.Getenv("DATABASE_URL"),
-		PubSubProjectID:        os.Getenv("PUBSUB_PROJECT_ID"),
-		PubSubSubscriptionID:   envOrDefault("EVENTSTORE_PUBSUB_SUBSCRIPTION_ID", "webhook-events-store"),
-		MaxOutstandingMessages: intOrDefault("EVENTSTORE_MAX_OUTSTANDING_MESSAGES", 2000),
-		MaxOutstandingBytes:    intOrDefault("EVENTSTORE_MAX_OUTSTANDING_BYTES", 256<<20),
+		DatabaseURL:          os.Getenv("DATABASE_URL"),
+		PubSubProjectID:      os.Getenv("PUBSUB_PROJECT_ID"),
+		PubSubSubscriptionID: envOrDefault("EVENTSTORE_PUBSUB_SUBSCRIPTION_ID", "webhook-events-store"),
+		// Bound in-flight messages well below the DB pool size×headroom: the
+		// Pub/Sub ReceiveScheduler spawns one goroutine per outstanding
+		// message, so 2000 here means 2000 goroutines queueing on 32 conns.
+		MaxOutstandingMessages: intOrDefault("EVENTSTORE_MAX_OUTSTANDING_MESSAGES", 256),
+		MaxOutstandingBytes:    intOrDefault("EVENTSTORE_MAX_OUTSTANDING_BYTES", 64<<20),
 		ReceiveGoroutines:      intOrDefault("EVENTSTORE_RECEIVE_GOROUTINES", 16),
 		MaxExtension:           time.Duration(intOrDefault("EVENTSTORE_MAX_EXTENSION_SEC", 600)) * time.Second,
 		DBMaxConns:             int32(intOrDefault("EVENTSTORE_DB_MAX_CONNS", 32)),

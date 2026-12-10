@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,10 +16,12 @@ type Validator struct {
 }
 
 type jsonSchema struct {
-	Required    []string            `json:"required"`
-	requiredSet map[string]struct{} `json:"-"`
-	Type        string              `json:"type"`
-	Properties  map[string]any      `json:"properties"`
+	Required   []string                   `json:"required"`
+	Type       string                     `json:"type"`
+	Properties map[string]json.RawMessage `json:"properties"`
+	// propertyTypes holds declared JSON-schema types ("string", "number",
+	// ...) per property that declares one at load time.
+	propertyTypes map[string]string `json:"-"`
 }
 
 func NewValidator(schemaPath string) (*Validator, error) {
@@ -59,9 +62,11 @@ func (v *Validator) loadSchemas(schemaPath string) error {
 		if err := json.Unmarshal(data, &schema); err != nil {
 			return fmt.Errorf("parse schema file %s: %w", file, err)
 		}
-		schema.requiredSet = make(map[string]struct{}, len(schema.Required))
-		for _, f := range schema.Required {
-			schema.requiredSet[f] = struct{}{}
+		schema.propertyTypes = make(map[string]string, len(schema.Properties))
+		for name, raw := range schema.Properties {
+			if typ := declaredPropertyType(raw); typ != "" {
+				schema.propertyTypes[name] = typ
+			}
 		}
 
 		v.schemas[source] = &schema
@@ -70,11 +75,29 @@ func (v *Validator) loadSchemas(schemaPath string) error {
 	return nil
 }
 
+// declaredPropertyType extracts the "type" from a property schema such as
+// {"type":"string"} (also accepting a bare "string"). Unsupported shapes
+// (e.g. a type union array) return "" and are left unconstrained.
+func declaredPropertyType(raw json.RawMessage) string {
+	var obj struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.Type != "" {
+		return obj.Type
+	}
+	var shorthand string
+	if err := json.Unmarshal(raw, &shorthand); err == nil {
+		return shorthand
+	}
+	return ""
+}
+
 func (v *Validator) Validate(source string, body []byte) error {
 	v.mu.RLock()
 	schema, exists := v.schemas[source]
 	v.mu.RUnlock()
 
+	// Unknown sources pass: there is no schema to enforce against.
 	if !exists {
 		return nil
 	}
@@ -86,49 +109,106 @@ func (v *Validator) Validate(source string, body []byte) error {
 		return nil
 	}
 
-	// Streaming required-field check with early exit: no full field-set map.
-	if len(schema.Required) == 0 {
-		if !json.Valid(body) {
-			return fmt.Errorf("invalid JSON")
+	// Fast path: with nothing required and no declared property types the
+	// only constraint is "valid JSON object" — json.Valid is alloc-free
+	// where validateObject would decode the whole tree into a map.
+	if len(schema.Required) == 0 && len(schema.propertyTypes) == 0 {
+		if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(body) {
+			return fmt.Errorf("invalid JSON object")
 		}
 		return nil
 	}
-	return validateRequiredFields(body, schema.requiredSet, schema.Required)
+
+	return validateObject(body, schema)
 }
 
-func validateRequiredFields(body []byte, requiredSet map[string]struct{}, required []string) error {
+// validateObject decodes body as a JSON object and enforces the schema:
+// required fields must be present (a null value counts as present) and
+// any property with a declared type must match it (null fails the check).
+func validateObject(body []byte, schema *jsonSchema) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
-	tok, err := dec.Token()
-	if err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return fmt.Errorf("invalid JSON object: %w", err)
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
+	if doc == nil {
+		// "null" decodes into a nil map without error.
 		return fmt.Errorf("invalid JSON object")
 	}
-	seen := make(map[string]struct{}, len(required))
-	for dec.More() {
-		keyTok, err := dec.Token()
+	// Reject trailing data after the object (json.Unmarshal parity).
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		if err != nil {
-			return fmt.Errorf("invalid JSON object key: %w", err)
+			return fmt.Errorf("invalid JSON: %w", err)
 		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return fmt.Errorf("invalid JSON object key")
-		}
-		if _, ok := requiredSet[key]; ok {
-			seen[key] = struct{}{}
-		}
-		// Skip value without retaining it.
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return fmt.Errorf("invalid JSON object value: %w", err)
-		}
+		return fmt.Errorf("invalid JSON: trailing data")
 	}
-	for _, field := range required {
-		if _, ok := seen[field]; !ok {
+
+	for _, field := range schema.Required {
+		if _, ok := doc[field]; !ok {
 			return fmt.Errorf("missing required field: %s", field)
 		}
 	}
+	for name, want := range schema.propertyTypes {
+		value, present := doc[name]
+		if !present {
+			continue
+		}
+		if !matchesJSONType(value, want) {
+			return fmt.Errorf("field %s: expected type %s, got %s", name, want, jsonTypeName(value))
+		}
+	}
 	return nil
+}
+
+func matchesJSONType(value any, want string) bool {
+	switch want {
+	case "string":
+		_, ok := value.(string)
+		return ok
+	case "number":
+		_, ok := value.(json.Number)
+		return ok
+	case "integer":
+		n, ok := value.(json.Number)
+		if !ok {
+			return false
+		}
+		_, err := n.Int64()
+		return err == nil
+	case "boolean":
+		_, ok := value.(bool)
+		return ok
+	case "object":
+		_, ok := value.(map[string]any)
+		return ok
+	case "array":
+		_, ok := value.([]any)
+		return ok
+	case "null":
+		return value == nil
+	default:
+		// Empty/unknown declared type: unconstrained.
+		return true
+	}
+}
+
+func jsonTypeName(value any) string {
+	switch value.(type) {
+	case nil:
+		return "null"
+	case string:
+		return "string"
+	case json.Number:
+		return "number"
+	case bool:
+		return "boolean"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	default:
+		return "unknown"
+	}
 }

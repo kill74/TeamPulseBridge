@@ -23,7 +23,7 @@ services:
     container_name: teampulse-integration-test
     environment:
       PORT: 8080
-      ENVIRONMENT: integration-test
+      ENVIRONMENT: test
       QUEUE_BACKEND: log
       REQUIRE_SECRETS: "false"
       ADMIN_AUTH_ENABLED: "false"

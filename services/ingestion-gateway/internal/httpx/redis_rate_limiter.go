@@ -2,7 +2,6 @@ package httpx
 
 import (
 	"context"
-	"hash/fnv"
 	"strconv"
 	"strings"
 	"time"
@@ -181,10 +180,18 @@ func (l *RedisRateLimiter) windowStart(t time.Time) int64 {
 func (l *RedisRateLimiter) redisKey(windowStart int64, key string) string {
 	// FNV-1a is ~10x cheaper than SHA256 for short rate-limit keys and does
 	// not need cryptographic strength here (just shard + collision avoidance).
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(key))
+	// Computed inline: hash/fnv heap-allocates and Write([]byte(key)) copies.
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
 	// Decimal avoids hex.EncodeToString alloc.
-	return l.prefix + ":" + strconv.FormatInt(windowStart, 10) + ":" + strconv.FormatUint(h.Sum64(), 16)
+	return l.prefix + ":" + strconv.FormatInt(windowStart, 10) + ":" + strconv.FormatUint(h, 16)
 }
 
 // AllowWithContext respects request cancellation; use it in middleware.

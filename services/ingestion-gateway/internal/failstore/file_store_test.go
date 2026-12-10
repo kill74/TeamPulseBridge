@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func TestFileStoreSaveAndGetByID(t *testing.T) {
@@ -126,5 +128,104 @@ func TestFileStoreListRecentMissingFileReturnsEmpty(t *testing.T) {
 	}
 	if len(recent) != 0 {
 		t.Fatalf("expected empty recent list, got %d", len(recent))
+	}
+}
+
+func TestFileStoreSavePreservesRetryCountOnResave(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "failed-events.jsonl")
+	store, err := NewFileStore(storePath)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	ctx := context.Background()
+	in := SaveInput{EventID: "evt_retry", Source: "github", Reason: "ERR_PUBLISH_FAILED", Body: []byte(`{"action":"opened"}`)}
+
+	first, err := store.Save(ctx, in)
+	if err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	if first.RetryCount != 0 {
+		t.Fatalf("expected retry_count 0 on first save, got %d", first.RetryCount)
+	}
+	if err := store.UpdateRetryCount(ctx, "evt_retry", 2); err != nil {
+		t.Fatalf("update retry count: %v", err)
+	}
+
+	// DLQ re-save of the same event must increment (Postgres ON CONFLICT
+	// semantics), not reset the budget to 0.
+	second, err := store.Save(ctx, in)
+	if err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	if second.RetryCount != 3 {
+		t.Fatalf("expected retry_count 3 after re-save, got %d", second.RetryCount)
+	}
+	recent, err := store.ListRecent(ctx, 10)
+	if err != nil {
+		t.Fatalf("list recent: %v", err)
+	}
+	if len(recent) != 1 || recent[0].RetryCount != 3 {
+		t.Fatalf("expected effective retry_count 3, got %+v", recent)
+	}
+}
+
+func TestFileStoreUpdateRetryCountRefreshesFailedAt(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "failed-events.jsonl")
+	store, err := NewFileStore(storePath)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	ctx := context.Background()
+	saved, err := store.Save(ctx, SaveInput{EventID: "evt_ts", Source: "github", Reason: "ERR_PUBLISH_FAILED", Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	if err := store.UpdateRetryCount(ctx, "evt_ts", 1); err != nil {
+		t.Fatalf("update retry count: %v", err)
+	}
+	found, err := store.GetByID(ctx, "evt_ts")
+	if err != nil {
+		t.Fatalf("get by id: %v", err)
+	}
+	if found.RetryCount != 1 {
+		t.Fatalf("expected retry_count 1, got %d", found.RetryCount)
+	}
+	if !found.FailedAt.After(saved.FailedAt) {
+		t.Fatalf("expected FailedAt refreshed by UpdateRetryCount: before=%v after=%v", saved.FailedAt, found.FailedAt)
+	}
+}
+
+func TestFileStoreRewriteTightensPermissions(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "failed-events.jsonl")
+	store, err := NewFileStore(storePath)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := store.Save(ctx, SaveInput{EventID: "evt_perm", Source: "github", Reason: "ERR_PUBLISH_FAILED", Body: []byte(`{}`)}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	// Pre-existing loose tmp file (e.g. left by an older binary) must be
+	// tightened to 0600 by the rewrite, not renamed into place as-is.
+	tmpPath := storePath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("seed tmp: %v", err)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		t.Fatalf("chmod tmp: %v", err)
+	}
+
+	if err := store.UpdateRetryCount(ctx, "evt_perm", 1); err != nil {
+		t.Fatalf("update retry count (rewrite): %v", err)
+	}
+	info, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatalf("stat store: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected store perm 0600 after rewrite, got %04o", perm)
 	}
 }

@@ -9,16 +9,18 @@ import (
 	"teampulsebridge/services/ingestion-gateway/internal/apperr"
 )
 
-// CombinedGate collapses general rate-limit + source rate-limit + dedup reservation
-// into a single Redis Lua invocation (1 RTT instead of 3).
+// CombinedGate collapses general rate-limit + source rate-limit into a single
+// Redis Lua invocation (1 RTT instead of 2).
 //
 // Usage (opt-in via RATE_LIMIT_COMBINED=true in cmd/server/main.go):
 //
 //	gate := NewCombinedGate(limiter, dedupPrefix, dedupTTL)
 //	mux.Use(RateLimitAndDedupCombined(gate, ...))
 //
-// Fail-open on any Redis error to preserve availability. Duplicates short-circuit
-// with 202 accepted (idempotent replay) without reaching the handler.
+// Fail-open on any Redis error to preserve availability. Dedup is NOT reserved
+// here: the handler dedups post-auth (a pre-auth SETNX would burn dedup keys on
+// unauthenticated/forged requests and double-dedup with the handler store).
+// DedupPrefix/DedupTTL are retained for CombinedGate construction compatibility.
 type CombinedGate struct {
 	Limiter     *RedisRateLimiter
 	DedupPrefix string
@@ -39,16 +41,12 @@ type CombinedGateConfig struct {
 	Sources           map[string]int
 	SourceDefault     int
 	TrustedProxyCIDRs []string
-	DedupEnabled      bool
 	OnReject          func(r *http.Request, reason string, status int)
-	OnDuplicate       func(r *http.Request, source, eventID string)
-	// EventIDFromRequest extracts a stable dedup key without reading the body.
-	// Return "" to skip dedup for this request (e.g. body-derived IDs).
-	EventIDFromRequest func(r *http.Request, source string) string
 }
 
-// RateLimitAndDedupCombined replaces RateLimit+SourceRateLimit+handler-Seen with 1 RTT.
-// Non-webhook paths only pay the general check; webhook paths pay general+source+dedup.
+// RateLimitAndDedupCombined replaces RateLimit+SourceRateLimit with 1 RTT.
+// Non-webhook paths only pay the general check; webhook paths pay general+source.
+// Dedup stays in the handler (post-auth); this gate never reserves dedup keys.
 func RateLimitAndDedupCombined(gate *CombinedGate, cfg CombinedGateConfig) Middleware {
 	if !cfg.Enabled || gate == nil || gate.Limiter == nil {
 		return func(next http.Handler) http.Handler { return next }
@@ -87,20 +85,9 @@ func RateLimitAndDedupCombined(gate *CombinedGate, cfg CombinedGateConfig) Middl
 				sourceKey = "source|" + source + "|" + ip
 			}
 
-			dedupKey := ""
-			var eventID string
-			if cfg.DedupEnabled && source != "" && cfg.EventIDFromRequest != nil {
-				if eid := strings.TrimSpace(cfg.EventIDFromRequest(r, source)); eid != "" {
-					eventID = eid
-					if gate.DedupPrefix != "" {
-						dedupKey = gate.DedupPrefix + ":" + source + ":" + eid
-					} else {
-						dedupKey = "webhook_dedup:" + source + ":" + eid
-					}
-				}
-			}
-
-			res := gate.Limiter.CombinedCheckWithContext(r.Context(), generalKey, sourceKey, dedupKey, generalLimit, sourceLimit, gate.DedupTTL)
+			// Empty dedup key: rate-limiting only in the single Lua call. The
+			// handler dedups post-auth, so pre-reserving here would double-dedup.
+			res := gate.Limiter.CombinedCheckWithContext(r.Context(), generalKey, sourceKey, "", generalLimit, sourceLimit, gate.DedupTTL)
 
 			if !res.GeneralAllowed {
 				if cfg.OnReject != nil {
@@ -122,15 +109,6 @@ func RateLimitAndDedupCombined(gate *CombinedGate, cfg CombinedGateConfig) Middl
 				WriteError(w, r.Context(), http.StatusTooManyRequests, apperr.New(
 					"httpx.CombinedGate", apperr.CodeRateLimitExceeded, "rate limit exceeded for source: "+source, nil,
 				), nil)
-				return
-			}
-			if dedupKey != "" && res.IsDuplicate {
-				if cfg.OnDuplicate != nil {
-					cfg.OnDuplicate(r, source, eventID)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusAccepted)
-				_, _ = w.Write([]byte(`{"status":"accepted","duplicate":true}`))
 				return
 			}
 			next.ServeHTTP(w, r)

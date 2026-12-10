@@ -2,6 +2,7 @@ package securityaudit
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -88,6 +89,50 @@ func TestFileStorePrunesExpiredRecordsOnSave(t *testing.T) {
 	}
 	if recent[0].Reason != "rate_limit_exceeded" {
 		t.Fatalf("expected pruned store to keep newest reason, got %q", recent[0].Reason)
+	}
+}
+
+func TestFileStorePruneTightensPermissions(t *testing.T) {
+	now := time.Date(2026, time.January, 10, 9, 0, 0, 0, time.UTC)
+	clk := &auditClock{t: now}
+
+	storePath := filepath.Join(t.TempDir(), "security-audit.jsonl")
+	store, err := newFileStore(storePath, 1, clk.Now, time.Nanosecond)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+
+	if _, err := store.Save(context.Background(), SaveInput{
+		Category: "request_rejected", Outcome: "rejected", Source: "admin",
+		Reason: "admin_jwt_invalid", Path: "/admin/configz", HTTPStatus: 401,
+	}); err != nil {
+		t.Fatalf("save initial record: %v", err)
+	}
+
+	// Pre-existing loose tmp file must be tightened to 0600 by the prune
+	// rewrite, not renamed into place as-is.
+	tmpPath := storePath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("seed tmp: %v", err)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		t.Fatalf("chmod tmp: %v", err)
+	}
+
+	clk.Add(48 * time.Hour)
+	if _, err := store.Save(context.Background(), SaveInput{
+		Category: "request_rejected", Outcome: "rejected", Source: "admin",
+		Reason: "rate_limit_exceeded", Path: "/admin/configz", HTTPStatus: 429,
+	}); err != nil {
+		t.Fatalf("save replacement record: %v", err)
+	}
+
+	info, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatalf("stat store: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected store perm 0600 after prune rewrite, got %04o", perm)
 	}
 }
 

@@ -120,6 +120,9 @@ func configsEqual(a, b Config) bool {
 		a.QueueWorkers == b.QueueWorkers &&
 		a.QueueBulkheadEnabled == b.QueueBulkheadEnabled &&
 		a.QueueBulkheadBufferPerSource == b.QueueBulkheadBufferPerSource &&
+		a.QueueBulkheadMaxSources == b.QueueBulkheadMaxSources &&
+		a.QueueBatchSize == b.QueueBatchSize &&
+		a.QueueBatchFlushMs == b.QueueBatchFlushMs &&
 		a.QueueBackpressureEnabled == b.QueueBackpressureEnabled &&
 		a.QueueBackpressureSoftLimitPercent == b.QueueBackpressureSoftLimitPercent &&
 		a.QueueBackpressureHardLimitPercent == b.QueueBackpressureHardLimitPercent &&
@@ -134,6 +137,7 @@ func configsEqual(a, b Config) bool {
 		a.AdminRateLimitRPM == b.AdminRateLimitRPM &&
 		a.RateLimitBackend == b.RateLimitBackend &&
 		a.RateLimitRedisPrefix == b.RateLimitRedisPrefix &&
+		a.RateLimitCombined == b.RateLimitCombined &&
 		a.DedupEnabled == b.DedupEnabled &&
 		a.DedupTTLSeconds == b.DedupTTLSeconds &&
 		a.DedupRedisPrefix == b.DedupRedisPrefix &&
@@ -142,9 +146,12 @@ func configsEqual(a, b Config) bool {
 		a.RetryEnabled == b.RetryEnabled &&
 		a.RetryMaxAttempts == b.RetryMaxAttempts &&
 		a.RetryIntervalSec == b.RetryIntervalSec &&
+		a.RetryWorkers == b.RetryWorkers &&
 		a.SourceRateLimitEnabled == b.SourceRateLimitEnabled &&
 		a.SourceRateLimitDefault == b.SourceRateLimitDefault &&
 		a.PIIScrubbingEnabled == b.PIIScrubbingEnabled &&
+		a.PIIScrubAsync == b.PIIScrubAsync &&
+		a.PIIMaxScrubBytes == b.PIIMaxScrubBytes &&
 		a.AdminAuthEnabled == b.AdminAuthEnabled &&
 		a.FailedStoreEnabled == b.FailedStoreEnabled &&
 		a.FailedStorePath == b.FailedStorePath &&
@@ -156,6 +163,9 @@ func configsEqual(a, b Config) bool {
 		a.RedisAddr == b.RedisAddr &&
 		a.RedisPassword == b.RedisPassword &&
 		a.RedisDB == b.RedisDB &&
+		a.RedisPoolSize == b.RedisPoolSize &&
+		a.RedisMinIdleConns == b.RedisMinIdleConns &&
+		a.RedisIOTimeoutMs == b.RedisIOTimeoutMs &&
 		a.DatabaseURL == b.DatabaseURL &&
 		a.PubSubProjectID == b.PubSubProjectID &&
 		a.PubSubTopicID == b.PubSubTopicID &&
@@ -164,6 +174,17 @@ func configsEqual(a, b Config) bool {
 		a.PubSubMaxOutstandingMessages == b.PubSubMaxOutstandingMessages &&
 		a.PubSubMaxOutstandingBytes == b.PubSubMaxOutstandingBytes &&
 		a.PubSubFlowControlBehavior == b.PubSubFlowControlBehavior &&
+		a.PubSubBatchDelayMs == b.PubSubBatchDelayMs &&
+		a.PubSubBatchCountThreshold == b.PubSubBatchCountThreshold &&
+		a.PubSubBatchByteThreshold == b.PubSubBatchByteThreshold &&
+		a.CircuitBreakerThreshold == b.CircuitBreakerThreshold &&
+		a.CircuitBreakerRecoverySec == b.CircuitBreakerRecoverySec &&
+		a.LogLevel == b.LogLevel &&
+		a.HTTPMaxInflight == b.HTTPMaxInflight &&
+		a.HTTPMaxHeaderBytes == b.HTTPMaxHeaderBytes &&
+		a.HTTPH2CEnabled == b.HTTPH2CEnabled &&
+		a.OTELTracesSamplerRatio == b.OTELTracesSamplerRatio &&
+		a.UISmokeTestEnabled == b.UISmokeTestEnabled &&
 		a.AdminJWTSecret == b.AdminJWTSecret &&
 		a.AdminJWTIssuer == b.AdminJWTIssuer &&
 		a.AdminJWTAudience == b.AdminJWTAudience &&
@@ -178,6 +199,7 @@ func configsEqual(a, b Config) bool {
 		a.ChaosLatencyMaxMs == b.ChaosLatencyMaxMs &&
 		slices.Equal(a.AdminAllowCIDRs, b.AdminAllowCIDRs) &&
 		slices.Equal(a.TrustedProxyCIDRs, b.TrustedProxyCIDRs) &&
+		slices.Equal(a.RedisClusterAddrs, b.RedisClusterAddrs) &&
 		maps.Equal(a.SourceRateLimits, b.SourceRateLimits)
 }
 
@@ -334,6 +356,8 @@ func LoadFromMap(overrides map[string]string) Config {
 		RedisPoolSize:                     getInt("REDIS_POOL_SIZE", 32),
 		RedisMinIdleConns:                 getInt("REDIS_MIN_IDLE_CONNS", 8),
 		RedisIOTimeoutMs:                  getInt("REDIS_IO_TIMEOUT_MS", 100),
+		RedisClusterAddrs:                 getCSV("REDIS_CLUSTER_ADDRS"),
+		RateLimitCombined:                 getBool("RATE_LIMIT_COMBINED", false),
 		DedupRedisPrefix:                  get("DEDUP_REDIS_PREFIX", "webhook_dedup"),
 		FailedStoreEnabled:                getBool("FAILED_EVENT_STORE_ENABLED", true),
 		FailedStorePath:                   get("FAILED_EVENT_STORE_PATH", "data/failed-events.jsonl"),
@@ -377,10 +401,13 @@ func LoadFromMap(overrides map[string]string) Config {
 		LogLevel:                          get("LOG_LEVEL", "info"),
 		HTTPMaxInflight:                   getInt("HTTP_MAX_INFLIGHT", 512),
 		HTTPMaxHeaderBytes:                getInt("HTTP_MAX_HEADER_BYTES", 8192),
+		HTTPH2CEnabled:                    getBool("HTTP_H2C_ENABLED", false),
+		OTELTracesSamplerRatio:            getFloat("OTEL_TRACES_SAMPLER_RATIO", 0.02),
 		ChaosEnabled:                      getBool("CHAOS_ENABLED", false),
 		ChaosErrorRate:                    getFloat("CHAOS_ERROR_RATE", 0.0),
 		ChaosLatencyRate:                  getFloat("CHAOS_LATENCY_RATE", 0.0),
 		ChaosLatencyMinMs:                 getInt("CHAOS_LATENCY_MIN_MS", 100),
 		ChaosLatencyMaxMs:                 getInt("CHAOS_LATENCY_MAX_MS", 500),
+		UISmokeTestEnabled:                getBool("UI_SMOKE_TEST_ENABLED", false),
 	}
 }

@@ -1,7 +1,9 @@
 package queue
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
 )
 
@@ -31,26 +33,31 @@ func (s *StructuralScrubber) Scrub(body []byte) []byte {
 	if len(body) == 0 {
 		return body
 	}
-	// Fast-path: no sensitive hint substring => skip Unmarshal/walk/Marshal.
-	sampleLen := len(body)
-	if sampleLen > 4096 {
-		sampleLen = 4096
-	}
-	hasHint := false
+	// Fast-path: no sensitive hint substring anywhere in the body =>
+	// skip decode/walk/encode and return the payload byte-identical.
+	// The scan must cover the whole body: a secret later in a large
+	// payload must not slip past a prefix-only check.
 	for _, f := range s.SensitiveFields {
-		if containsFold(body[:sampleLen], f) {
-			hasHint = true
-			break
+		if containsFold(body, f) {
+			return s.scrubJSON(body)
 		}
 	}
-	if !hasHint && len(body) > 4096 {
-		// Large clean payload: skip full parse. Small payloads still go
-		// through the exact path below (cheap) to stay safe.
+	return body
+}
+
+func (s *StructuralScrubber) scrubJSON(body []byte) []byte {
+	// UseNumber keeps large integers as json.Number instead of mangling
+	// them into float64 (1.2345678901234568e+19).
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		// Not valid JSON: passthrough unchanged.
 		return body
 	}
-	var doc any
-	if err := json.Unmarshal(body, &doc); err != nil {
-		// Not valid JSON, fallback to basic regex scrubbing or return as is
+	// Reject trailing data after the first value (json.Unmarshal parity).
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return body
 	}
 
@@ -81,8 +88,18 @@ func (s *StructuralScrubber) scrubRecursive(v any) {
 }
 
 func (s *StructuralScrubber) isSensitive(key string) bool {
-	_, ok := s.sensitiveSet[strings.ToLower(key)]
-	return ok
+	if _, ok := s.sensitiveSet[strings.ToLower(key)]; ok {
+		return true
+	}
+	if len(s.sensitiveSet) == 0 {
+		// Struct-literal construction without NewStructuralScrubber.
+		for _, f := range s.SensitiveFields {
+			if strings.EqualFold(f, key) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // containsFold reports whether b contains pattern case-insensitively

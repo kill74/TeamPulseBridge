@@ -144,6 +144,27 @@ func TestTransformingPublisher(t *testing.T) {
 	}
 }
 
+// Regression: payloads above maxBytes must still be scrubbed (workers are
+// async); the previous >maxBytes passthrough leaked secrets downstream.
+func TestSizeGatedScrubPublisherAlwaysScrubs(t *testing.T) {
+	mock := &mockPublisher{}
+	pub := NewSizeGatedScrubPublisher(mock, 4, ScrubTokens)
+
+	body := []byte(`{"token": "secret123"}`)
+	if len(body) <= 4 {
+		t.Fatal("test body must exceed maxBytes")
+	}
+	if err := pub.Publish(context.Background(), "test", body, nil); err != nil {
+		t.Fatalf("Publish() error = %v", err)
+	}
+	expected := `{"token": "[REDACTED_SECRET]"}`
+	if string(mock.lastBody) != expected {
+		t.Errorf("SizeGatedScrubPublisher passed large payload through unscathed")
+		t.Errorf("got:  %q", string(mock.lastBody))
+		t.Errorf("want: %q", expected)
+	}
+}
+
 type mockPublisher struct {
 	lastBody []byte
 }

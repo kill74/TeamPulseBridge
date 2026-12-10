@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"log/slog"
 	mathrand "math/rand/v2"
 	"net"
@@ -125,33 +124,35 @@ func (l *IPRateLimiter) Stop() {
 }
 
 func (l *IPRateLimiter) shardFor(key string) *ipShard {
-	// FNV over the key, no alloc beyond the hash itself.
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return l.shards[h.Sum32()%uint32(len(l.shards))]
+	return l.shards[fnv1a32(key)%uint32(len(l.shards))]
+}
+
+// fnv1a32 is FNV-1a 32-bit computed inline over the string bytes:
+// hash/fnv's New32a heap-allocates and Write([]byte(key)) copies the key.
+func fnv1a32(s string) uint32 {
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	h := uint32(offset32)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= prime32
+	}
+	return h
 }
 
 func (l *IPRateLimiter) CleanupStale() {
 	now := l.now().Unix()
 	currentWindowStart := now - (now % l.windowS)
-	threshold := currentWindowStart - l.windowS
 
 	for _, sh := range l.shards {
 		sh.mu.Lock()
 		for key, entry := range sh.entries {
-			if entry.windowStart < threshold {
+			// Only expired windows are ever deleted; entries in the current
+			// window carry live counters and must survive every sweep.
+			if entry.windowStart < currentWindowStart {
 				delete(sh.entries, key)
-			}
-		}
-		// Cap each shard to ~4k entries to bound memory under key flood.
-		if len(sh.entries) > 4096 {
-			n := 0
-			for key := range sh.entries {
-				delete(sh.entries, key)
-				n++
-				if n >= 1024 {
-					break
-				}
 			}
 		}
 		sh.mu.Unlock()
@@ -210,16 +211,13 @@ func (l *IPRateLimiter) maybeCleanupLocked(currentWindowStart int64, sh *ipShard
 	if int(h%uint64(l.cleanup)) != 0 {
 		return
 	}
-	// Opportunistic, shard-local only — never a full-map scan.
+	// Opportunistic, shard-local only. Delete every expired window in the
+	// shard; never touch current-window entries (that would reset live
+	// counters and silently grant extra quota).
 	for key, entry := range sh.entries {
-		if currentWindowStart-entry.windowStart > l.windowS {
+		if entry.windowStart < currentWindowStart {
 			delete(sh.entries, key)
 		}
-		if len(sh.entries) < 2048 {
-			// Keep the sweep short; backgroundCleanup handles the rest.
-			continue
-		}
-		break
 	}
 }
 
@@ -269,7 +267,7 @@ func Chain(h http.Handler, m ...Middleware) http.Handler {
 // middleware (timeouts, rate limits, full access logs).
 func IsProbePath(path string) bool {
 	switch path {
-	case "/healthz", "/readyz", "/metrics":
+	case "/healthz", "/livez", "/readyz", "/metrics":
 		return true
 	}
 	if strings.HasPrefix(path, "/assets/") {
@@ -464,6 +462,12 @@ func MaxInflight(limit, retryAfterSec int) Middleware {
 	sem := make(chan struct{}, limit)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Probes bypass the cap: under saturation a 503 to the kube
+			// probe would drain/restart healthy pods and worsen overload.
+			if IsProbePath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -647,17 +651,33 @@ func ClientIPFromRequest(r *http.Request, trustedProxyNets []*net.IPNet) string 
 	remoteIP := net.ParseIP(remoteHost)
 	if remoteIP != nil && ipInNets(remoteIP, trustedProxyNets) {
 		xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
-		if xff != "" {
-			parts := strings.Split(xff, ",")
-			if len(parts) > 0 {
-				if ip := strings.TrimSpace(parts[0]); net.ParseIP(ip) != nil {
-					return ip
-				}
+		if xff == "" {
+			// X-Real-IP is only a fallback when XFF is absent/empty.
+			if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xr) != nil {
+				return xr
+			}
+			return clientIPNoProxyTrust(r)
+		}
+		// Walk right-to-left skipping trusted hops: the rightmost entries were
+		// appended by the proxies closest to us, so anything left of the first
+		// untrusted hop may have been spoofed by that hop's client.
+		parts := strings.Split(xff, ",")
+		leftmost := ""
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(candidate)
+			if ip == nil {
+				continue
+			}
+			leftmost = candidate
+			if !ipInNets(ip, trustedProxyNets) {
+				return candidate
 			}
 		}
-		if xr := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xr) != nil {
-			return xr
+		if leftmost != "" {
+			return leftmost
 		}
+		// XFF present but no valid IPs: don't fall back to X-Real-IP.
 	}
 	return clientIPNoProxyTrust(r)
 }

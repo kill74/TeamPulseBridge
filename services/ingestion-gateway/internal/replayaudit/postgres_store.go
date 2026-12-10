@@ -22,14 +22,14 @@ func NewPostgresStore(pool *pgxpool.Pool) (*PostgresStore, error) {
 	query := `
 		CREATE TABLE IF NOT EXISTS replay_audit (
 			audit_id VARCHAR(64) PRIMARY KEY,
-			event_id VARCHAR(64) NOT NULL,
+			event_id VARCHAR(256) NOT NULL,
 			source VARCHAR(255) NOT NULL,
-			actor VARCHAR(255) NOT NULL,
+			actor VARCHAR(512) NOT NULL,
 			mode VARCHAR(50) NOT NULL,
 			result VARCHAR(50) NOT NULL,
 			error_code VARCHAR(100) NOT NULL,
 			http_status INT NOT NULL,
-			request_id VARCHAR(64) NOT NULL,
+			request_id VARCHAR(128) NOT NULL,
 			replayed_at TIMESTAMP WITH TIME ZONE NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS idx_replay_audit_replayed_at ON replay_audit(replayed_at DESC);
@@ -39,6 +39,22 @@ func NewPostgresStore(pool *pgxpool.Pool) (*PostgresStore, error) {
 	`
 	if _, err := pool.Exec(ctx, query); err != nil {
 		return nil, fmt.Errorf("create replay audit tables: %w", err)
+	}
+
+	// Widen columns on pre-existing databases (CREATE TABLE IF NOT EXISTS
+	// above is a no-op there): request_id/actor outgrew VARCHAR(64)/255,
+	// and event_id carries the same source_<sha256> fallback IDs (already
+	// up to 256 chars via the admin API) as failstore.event_id. ALTER to
+	// the same or a wider type succeeds as a no-op in Postgres, so this is
+	// idempotent; surface failures instead of silently keeping old widths.
+	for _, alter := range []string{
+		`ALTER TABLE replay_audit ALTER COLUMN request_id TYPE VARCHAR(128)`,
+		`ALTER TABLE replay_audit ALTER COLUMN actor TYPE VARCHAR(512)`,
+		`ALTER TABLE replay_audit ALTER COLUMN event_id TYPE VARCHAR(256)`,
+	} {
+		if _, err := pool.Exec(ctx, alter); err != nil {
+			return nil, fmt.Errorf("widen replay_audit columns: %w", err)
+		}
 	}
 
 	return &PostgresStore{

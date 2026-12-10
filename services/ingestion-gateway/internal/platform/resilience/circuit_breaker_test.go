@@ -92,6 +92,41 @@ func TestExecuteRecordsSuccessAndFailure(t *testing.T) {
 	}
 }
 
+// A straggler success (recorded after the breaker opened) must not close
+// an OPEN breaker; only a half-open probe success may.
+func TestRecordSuccessDoesNotCloseOpenBreaker(t *testing.T) {
+	cb := NewCircuitBreaker(1, time.Minute)
+	cb.RecordFailure()
+	if state := cb.State(); state != "open" {
+		t.Fatalf("state = %q, want open", state)
+	}
+	cb.RecordSuccess()
+	if state := cb.State(); state != "open" {
+		t.Fatalf("state = %q, want open after straggler success", state)
+	}
+	if cb.Allow() {
+		t.Fatal("open breaker should still reject after straggler success")
+	}
+}
+
+// A panic in Execute's fn is recorded as a failure and re-panicked.
+func TestExecutePanicRecordsFailureAndRepanics(t *testing.T) {
+	cb := NewCircuitBreaker(1, time.Minute)
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected Execute to re-panic")
+			}
+		}()
+		_, _ = Execute(context.Background(), cb, func(ctx context.Context) (string, error) {
+			panic("boom")
+		})
+	}()
+	if state := cb.State(); state != "open" {
+		t.Fatalf("state = %q, want open after panic (threshold 1)", state)
+	}
+}
+
 func TestNewCircuitBreakerAppliesDefaults(t *testing.T) {
 	cb := NewCircuitBreaker(0, 0)
 	if !cb.Allow() {

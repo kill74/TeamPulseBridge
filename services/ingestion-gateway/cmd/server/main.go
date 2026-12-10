@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
 	"regexp"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,22 +45,20 @@ func newPublicMux(appHandler, smokeHandler http.Handler) *http.ServeMux {
 }
 
 type deferredHandler struct {
-	mu      sync.RWMutex
-	handler http.Handler
+	handler atomic.Pointer[deferredHandlerHolder]
+}
+
+type deferredHandlerHolder struct {
+	h http.Handler
 }
 
 func (d *deferredHandler) set(h http.Handler) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.handler = h
+	d.handler.Store(&deferredHandlerHolder{h: h})
 }
 
 func (d *deferredHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	d.mu.RLock()
-	h := d.handler
-	d.mu.RUnlock()
-	if h != nil {
-		h.ServeHTTP(w, r)
+	if holder := d.handler.Load(); holder != nil {
+		holder.h.ServeHTTP(w, r)
 	}
 }
 
@@ -98,27 +97,11 @@ func NewHandlerBuilderWithLimiter(
 	}
 }
 
-// WithCombinedGate enables single-RTT rate-limit+dedup (opt-in via RATE_LIMIT_COMBINED=true).
+// WithCombinedGate enables single-RTT rate-limiting (opt-in via RATE_LIMIT_COMBINED=true).
+// The gate never reserves dedup keys; the handler dedups post-auth.
 func (b *HandlerBuilder) WithCombinedGate(gate *httpx.CombinedGate) *HandlerBuilder {
 	b.combinedGate = gate
 	return b
-}
-
-// headerOnlyEventID extracts stable IDs without reading the body, so the combined
-// gate can reserve dedup in 1 RTT. Body-derived IDs (slack/teams) fall back to
-// handler-level dedup.
-func headerOnlyEventID(r *http.Request, source string) string {
-	switch source {
-	case "github":
-		return strings.TrimSpace(r.Header.Get("X-GitHub-Delivery"))
-	case "gitlab":
-		for _, k := range []string{"X-Gitlab-Event-UUID", "X-Gitlab-Webhook-UUID", "X-Request-Id"} {
-			if v := strings.TrimSpace(r.Header.Get(k)); v != "" {
-				return v
-			}
-		}
-	}
-	return ""
 }
 
 func (b *HandlerBuilder) Build(publicMux http.Handler, durationHistogram metric.Float64Histogram) http.Handler {
@@ -138,8 +121,8 @@ func (b *HandlerBuilder) Build(publicMux http.Handler, durationHistogram metric.
 	//
 	// When RATE_LIMIT_COMBINED=true and a Redis gate is present, the two
 	// separate rate-limit middlewares are replaced by a single 1-RTT Lua
-	// (general + source + dedup). Otherwise the classic 3-RTT path is kept
-	// for backward compatibility.
+	// (general + source). Dedup stays in the handler (post-auth). Otherwise
+	// the classic 2-RTT path is kept for backward compatibility.
 	useCombined := b.cfg.RateLimitCombined && b.combinedGate != nil
 	rateLimitMw := httpx.RateLimit(httpx.RateLimitConfig{
 		Enabled:           b.cfg.RateLimitEnabled && !useCombined,
@@ -166,12 +149,7 @@ func (b *HandlerBuilder) Build(publicMux http.Handler, durationHistogram metric.
 		Sources:           b.cfg.SourceRateLimits,
 		SourceDefault:     b.cfg.SourceRateLimitDefault,
 		TrustedProxyCIDRs: b.cfg.TrustedProxyCIDRs,
-		DedupEnabled:      b.cfg.DedupEnabled,
 		OnReject:          b.securityFn,
-		OnDuplicate: func(r *http.Request, source, eventID string) {
-			b.securityFn(r, "duplicate_short_circuit:"+source, http.StatusAccepted)
-		},
-		EventIDFromRequest: headerOnlyEventID,
 	})
 	return httpx.Chain(
 		publicMux,
@@ -235,8 +213,9 @@ func run() int {
 
 	logger := observability.NewLogger("ingestion-gateway", cfg.Environment, buildVersion)
 
-	ctx := context.Background()
-	telemetry, err := observability.Setup(ctx, logger.Logger, "ingestion-gateway")
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer setupCancel()
+	telemetry, err := observability.Setup(setupCtx, logger.Logger, "ingestion-gateway")
 	if err != nil {
 		logger.Error("telemetry setup failed", "error", err)
 		return 1
@@ -339,7 +318,9 @@ func run() int {
 		poolCfg.HealthCheckPeriod = 30 * time.Second
 		// Prepared statements: avoids re-parse/planning per Save/GetByID/ListRecent.
 		poolCfg.ConnConfig.RuntimeParams["statement_cache_mode"] = "prepare"
-		pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+		pgCtx, pgCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer pgCancel()
+		pool, err := pgxpool.NewWithConfig(pgCtx, poolCfg)
 		if err != nil {
 			logger.Error("failed to connect to postgres database", "error", redactDSN(err.Error()))
 			return 1
@@ -431,7 +412,9 @@ func run() int {
 		}
 	}
 
-	runtimePublisher, err := queue.BuildRuntimePublisher(ctx, cfg, logger.Logger, queue.AsyncPublisherOptions{
+	publisherCtx, publisherCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer publisherCancel()
+	runtimePublisher, err := queue.BuildRuntimePublisher(publisherCtx, cfg, logger.Logger, queue.AsyncPublisherOptions{
 		Hooks: queue.AsyncPublisherHooks{
 			OnBackpressure: func(metricCtx context.Context, source, action string, _ queue.PublisherSnapshot) {
 				telemetry.QueueBackpressureCounter.Add(metricCtx, 1,
@@ -587,10 +570,12 @@ func run() int {
 		var err error
 		schemaValidator, err = schema.NewValidator(cfg.SchemaPath)
 		if err != nil {
-			logger.Error("schema validation disabled due to invalid configuration", "error", err)
-		} else {
-			logger.Info("schema validation enabled", "path", cfg.SchemaPath)
+			// Fail closed: never serve unvalidated payloads when validation
+			// was explicitly requested but the validator cannot be built.
+			logger.Error("schema validator initialization failed; refusing to start", "error", err)
+			return 1
 		}
+		logger.Info("schema validation enabled", "path", cfg.SchemaPath)
 	}
 
 	h := handlers.NewWebhookHandlerWithDependencies(cfg, runtimePublisher.Publisher, logger.Logger, func(reqCtx context.Context, source string, status int) {
@@ -673,6 +658,7 @@ func run() int {
 	webhookMux.HandleFunc("GET /assets/ui.css", handlers.ProductUIStyles)
 	webhookMux.HandleFunc("GET /assets/ui.js", handlers.ProductUIScript)
 	webhookMux.HandleFunc("GET /healthz", healthChecker.Healthz)
+	webhookMux.HandleFunc("GET /livez", healthChecker.Livez)
 	webhookMux.HandleFunc("GET /readyz", healthChecker.Readyz)
 	webhookMux.Handle("GET /metrics", telemetry.MetricsHandler)
 	webhookMux.HandleFunc("GET /admin/ui", admin.HandleAdminUI)
@@ -736,8 +722,7 @@ func run() int {
 	if cfg.RateLimitCombined && redisLimiter != nil {
 		gate := httpx.NewCombinedGate(redisLimiter, cfg.DedupRedisPrefix, dedupTTL)
 		handlerBuilder.WithCombinedGate(gate)
-		logger.Info("combined 1-RTT rate-limit+dedup gate enabled",
-			"dedup_prefix", cfg.DedupRedisPrefix, "dedup_ttl", dedupTTL.String())
+		logger.Info("combined 1-RTT rate-limit gate enabled")
 	} else if cfg.RateLimitCombined {
 		logger.Warn("RATE_LIMIT_COMBINED=true but no redis limiter; falling back to 3-RTT path")
 	}
@@ -766,7 +751,10 @@ func run() int {
 	}
 
 	handlerWrapper := &deferredHandler{}
-	uiSmokeProxy := handlers.NewUISmokeTestProxy(handlerWrapper, cfg.TrustedProxyCIDRs)
+	var uiSmokeProxy http.Handler
+	if cfg.UISmokeTestEnabled {
+		uiSmokeProxy = handlers.NewUISmokeTestProxy(handlerWrapper, cfg.TrustedProxyCIDRs)
+	}
 	publicMux := newPublicMux(webhookMux, uiSmokeProxy)
 	handler := handlerBuilder.Build(publicMux, telemetry.HTTPDurationHistogram)
 	handlerWrapper.set(handler)
@@ -782,21 +770,28 @@ func run() int {
 		httpHandler = newH2CHandler(handler)
 		logger.Info("h2c enabled", "max_concurrent_streams", 250)
 	}
+	readWriteTimeout := serverReadWriteTimeout(cfg.RequestTimeoutSec)
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 3 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		ReadTimeout:       readWriteTimeout,
+		WriteTimeout:      readWriteTimeout,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
+	certFile, keyFile, tlsEnabled, err := resolveTLSConfig()
+	if err != nil {
+		logger.Error("TLS configuration invalid; refusing plaintext fallback", "error", err)
+		return 1
+	}
+
 	serverErr := make(chan error, 1)
+	serverDone := make(chan struct{})
 	go func() {
-		certFile := envOrTLS("TLS_CERT_FILE")
-		keyFile := envOrTLS("TLS_KEY_FILE")
-		if certFile != "" && keyFile != "" {
+		defer close(serverDone)
+		if tlsEnabled {
 			logger.Info("ingestion-gateway listening (TLS)", "port", cfg.Port)
 			if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 				logger.Error("server failed", "error", err)
@@ -814,12 +809,14 @@ func run() int {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
+	shutdownErr := false
 	select {
 	case <-stop:
-		signal.Stop(stop)
 	case err := <-serverErr:
+		shutdownErr = true
 		logger.Error("server error triggered shutdown", "error", err)
 	}
+	signal.Stop(stop)
 
 	// 30s drain (was 10s < Read/Write 15s + PubSub 5s, truncating in-flight).
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -828,7 +825,21 @@ func run() int {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
+	<-serverDone
 
+	// Stop producers before their stores: retry scheduler may still publish
+	// failures into the async stores, and the publisher drains its workers
+	// (which may write audit records) before those stores close. The defers
+	// registered earlier remain for early-return paths; second calls are
+	// safe — Scheduler.Stop is guarded by its stopped flag and every
+	// publisher closer is once-guarded (AsyncPublisher.once,
+	// PubSubPublisher.closeOnce, CircuitBreaker.Close no-op, LogPublisher nil).
+	if retryScheduler != nil {
+		retryScheduler.Stop()
+	}
+	if closeErr := runtimePublisher.Close(); closeErr != nil {
+		logger.Error("publisher close failed", "error", closeErr)
+	}
 	deduper.Stop()
 	handlerBuilder.Stop()
 	// Drain async audit/fail stores so buffered records persist on shutdown.
@@ -846,7 +857,41 @@ func run() int {
 			logger.Error("redis client close failed", "error", closeErr)
 		}
 	}
+	if shutdownErr {
+		return 1
+	}
 	return 0
+}
+
+// serverReadWriteTimeout derives the HTTP read/write budget from the request
+// timeout: at least 15s, otherwise request timeout plus a 5s grace margin.
+func serverReadWriteTimeout(requestTimeoutSec int) time.Duration {
+	timeout := 15 * time.Second
+	if derived := time.Duration(requestTimeoutSec)*time.Second + 5*time.Second; derived > timeout {
+		timeout = derived
+	}
+	return timeout
+}
+
+// resolveTLSConfig applies fail-closed TLS selection: if either of
+// TLS_CERT_FILE/TLS_KEY_FILE is set, both must be set and point at existing
+// files. Plaintext is served only when both are unset.
+func resolveTLSConfig() (certFile, keyFile string, enabled bool, err error) {
+	certFile = strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
+	keyFile = strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
+	if certFile == "" && keyFile == "" {
+		return "", "", false, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return "", "", true, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must both be set")
+	}
+	if _, statErr := os.Stat(certFile); statErr != nil {
+		return "", "", true, fmt.Errorf("TLS_CERT_FILE %q is not usable: %w", certFile, statErr)
+	}
+	if _, statErr := os.Stat(keyFile); statErr != nil {
+		return "", "", true, fmt.Errorf("TLS_KEY_FILE %q is not usable: %w", keyFile, statErr)
+	}
+	return certFile, keyFile, true, nil
 }
 
 func securitySourceFromPath(path string) string {
@@ -867,17 +912,6 @@ func securitySourceFromPath(path string) string {
 		}
 	}
 	return "http"
-}
-
-func envOrTLS(key string) string {
-	v := os.Getenv(key)
-	if v == "" {
-		return ""
-	}
-	if _, err := os.Stat(v); err != nil {
-		return ""
-	}
-	return v
 }
 
 func redactDSN(s string) string {

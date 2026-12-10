@@ -70,13 +70,15 @@ func (p *TransformingPublisher) SourceSnapshots() map[string]PublisherSnapshot {
 	return nil
 }
 
-// SizeGatedScrubPublisher skips expensive scrubbing above maxBytes (large
-// payloads are passed through; operators should scrub those async offline).
-// Below the gate it behaves like TransformingPublisher.
+// SizeGatedScrubPublisher applies transformers to every payload regardless
+// of size. It runs inside async queue workers, so scrubbing large bodies
+// must not be skipped: a >maxBytes passthrough would leak secrets to the
+// downstream. maxBytes is retained only for API compatibility (callers and
+// config still pass it) and no longer gates scrubbing.
 type SizeGatedScrubPublisher struct {
 	wrapped      Publisher
 	transformers []Transformer
-	maxBytes     int
+	maxBytes     int // retained for API compatibility; scrubbing is never skipped
 }
 
 func NewSizeGatedScrubPublisher(wrapped Publisher, maxBytes int, transformers ...Transformer) *SizeGatedScrubPublisher {
@@ -84,13 +86,6 @@ func NewSizeGatedScrubPublisher(wrapped Publisher, maxBytes int, transformers ..
 }
 
 func (p *SizeGatedScrubPublisher) Publish(ctx context.Context, source string, body []byte, headers map[string]string) error {
-	if p.maxBytes > 0 && len(body) > p.maxBytes {
-		// Large payload fast-path: enqueue as-is to keep workers flowing.
-		if err := p.wrapped.Publish(ctx, source, body, headers); err != nil {
-			return fmt.Errorf("size-gated scrub publish (passthrough): %w", err)
-		}
-		return nil
-	}
 	scrubbed := body
 	// Single copy, then in-place transforms.
 	if len(p.transformers) > 0 {
