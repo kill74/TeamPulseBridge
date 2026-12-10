@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -24,13 +25,7 @@ func (r *RuntimePublisher) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) == 0 {
-		return nil
-	}
-	if len(errs) == 1 {
-		return errs[0]
-	}
-	return fmt.Errorf("multiple publisher close errors: %v", errs)
+	return errors.Join(errs...)
 }
 
 func (r *RuntimePublisher) Snapshot() PublisherSnapshot {
@@ -55,11 +50,11 @@ func BuildRuntimePublisher(ctx context.Context, cfg config.Config, logger *slog.
 	case "pubsub":
 		batchDelay := time.Duration(cfg.PubSubBatchDelayMs) * time.Millisecond
 		if batchDelay <= 0 {
-			batchDelay = 20 * time.Millisecond
+			batchDelay = 5 * time.Millisecond
 		}
 		batchCount := cfg.PubSubBatchCountThreshold
 		if batchCount <= 0 {
-			batchCount = 500
+			batchCount = 128
 		}
 		batchBytes := cfg.PubSubBatchByteThreshold
 		if batchBytes <= 0 {

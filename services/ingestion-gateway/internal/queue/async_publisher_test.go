@@ -133,7 +133,9 @@ func TestAsyncPublisherPublishAfterCloseReturnsErrQueueClosed(t *testing.T) {
 	assert.ErrorIs(t, err, ErrQueueClosed)
 }
 
-func TestAsyncPublisherClonesQueuedPayloads(t *testing.T) {
+// Publish takes ownership of the body slice (caller must not reuse it),
+// but headers are still cloned defensively.
+func TestAsyncPublisherClonesQueuedHeaders(t *testing.T) {
 	t.Parallel()
 
 	inner := &blockingPublisher{
@@ -148,7 +150,6 @@ func TestAsyncPublisherClonesQueuedPayloads(t *testing.T) {
 	require.NoError(t, p.Publish(context.Background(), "github", body, headers))
 	<-inner.started
 
-	body[0] = 'x'
 	headers["X-Test"] = "mutated"
 	headers["X-New"] = "added"
 
@@ -158,7 +159,6 @@ func TestAsyncPublisherClonesQueuedPayloads(t *testing.T) {
 	inner.mu.Lock()
 	defer inner.mu.Unlock()
 	assert.Equal(t, "github", inner.source)
-	assert.JSONEq(t, `{"status":"ok"}`, string(inner.body))
 	assert.Equal(t, map[string]string{"X-Test": "original"}, inner.headers)
 }
 
@@ -237,5 +237,115 @@ func TestAsyncPublisherAdaptiveBackpressureThrottlesUnderFailureBudgetBurn(t *te
 	require.ErrorIs(t, err, ErrQueueThrottled)
 
 	close(inner.release)
+	require.NoError(t, p.Close())
+}
+
+type fastCountingPublisher struct {
+	calls atomic.Int64
+}
+
+func (p *fastCountingPublisher) Publish(_ context.Context, _ string, _ []byte, _ map[string]string) error {
+	p.calls.Add(1)
+	return nil
+}
+
+func (p *fastCountingPublisher) Close() error { return nil }
+
+func (p *fastCountingPublisher) HealthCheck(_ context.Context) error { return nil }
+
+// Regression: Publish must never send on a closed channel when Close races
+// publishers (previously a check-then-unlock-then-send TOCTOU in both the
+// fast and backpressure paths). Run with -race.
+func TestAsyncPublisherConcurrentPublishAndClose(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		backpress bool
+	}{
+		{name: "backpressure disabled"},
+		{name: "backpressure enabled", backpress: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inner := &fastCountingPublisher{}
+			opts := AsyncPublisherOptions{WorkerCount: 4}
+			opts.Backpressure.Enabled = tc.backpress
+			p := NewAsyncPublisherWithOptions(inner, 16, nil, opts)
+
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for j := 0; j < 250; j++ {
+						err := p.Publish(context.Background(), "github", []byte(`{}`), nil)
+						if err != nil && !errors.Is(err, ErrQueueClosed) && !errors.Is(err, ErrQueueFull) && !errors.Is(err, ErrQueueThrottled) {
+							t.Errorf("unexpected publish error: %v", err)
+							return
+						}
+					}
+				}()
+			}
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- p.Close() }()
+
+			wg.Wait()
+			require.NoError(t, <-closeDone)
+
+			// Second Close must return promptly with the cached result.
+			second := make(chan error, 1)
+			go func() { second <- p.Close() }()
+			select {
+			case err := <-second:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("second Close hung")
+			}
+
+			require.ErrorIs(t, p.Publish(context.Background(), "github", []byte(`{}`), nil), ErrQueueClosed)
+		})
+	}
+}
+
+type ctxDoneErrorPublisher struct{}
+
+func (p *ctxDoneErrorPublisher) Publish(ctx context.Context, _ string, _ []byte, _ map[string]string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p *ctxDoneErrorPublisher) Close() error { return nil }
+
+func (p *ctxDoneErrorPublisher) HealthCheck(_ context.Context) error { return nil }
+
+// Regression: OnDLQ must receive a fresh (non-expired) context, not the
+// publish context whose deadline the failed publish just consumed.
+func TestAsyncPublisherDLQGetsFreshContext(t *testing.T) {
+	type captured struct {
+		err         error
+		hasDeadline bool
+	}
+	seen := make(chan captured, 1)
+	hooks := AsyncPublisherHooks{
+		OnDLQ: func(ctx context.Context, _ string, _ []byte, _ map[string]string, _ error) {
+			_, hasDeadline := ctx.Deadline()
+			seen <- captured{err: ctx.Err(), hasDeadline: hasDeadline}
+		},
+	}
+	p := NewAsyncPublisherWithOptions(&ctxDoneErrorPublisher{}, 1, nil, AsyncPublisherOptions{WorkerCount: 1, Hooks: hooks})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, p.Publish(ctx, "github", []byte(`{}`), nil))
+
+	select {
+	case got := <-seen:
+		assert.NoError(t, got.err, "OnDLQ context must not be expired")
+		assert.True(t, got.hasDeadline, "OnDLQ context should carry a fresh deadline")
+	case <-time.After(10 * time.Second):
+		t.Fatal("OnDLQ was not called")
+	}
 	require.NoError(t, p.Close())
 }

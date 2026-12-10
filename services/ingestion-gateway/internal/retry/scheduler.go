@@ -165,11 +165,31 @@ func (s *Scheduler) processRetries(parent context.Context) {
 			continue
 		}
 
+		// Ctx-aware semaphore acquire: a bare sem send blocks the loop
+		// (and, via wg.Wait at the end, the Stop/tick path) for as long as
+		// all workers are busy, even after ctx is cancelled. Bail out and
+		// wait for in-flight retries instead of acquiring new ones.
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(ev failstore.FailedEvent) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			// A panicking publisher/store must not crash the scheduler
+			// goroutine (and, with it, the whole process tick loop).
+			defer func() {
+				if r := recover(); r != nil && s.logger != nil {
+					s.logger.Error("retry panicked; recovered",
+						"event_id", ev.EventID,
+						"source", ev.Source,
+						"panic", r,
+					)
+				}
+			}()
 			s.retryEvent(ctx, ev)
 		}(event)
 	}

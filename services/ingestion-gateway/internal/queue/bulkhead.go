@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,10 +28,19 @@ type BulkheadPublisher struct {
 	options         AsyncPublisherOptions
 	softLimit       int
 	hardLimit       int
-	// cachedAggregate avoids O(N) Snapshot work on every metrics scrape.
-	cachedAt   atomic.Int64 // unix nano
-	cachedAgg  atomic.Value // PublisherSnapshot
+	// cachedAgg avoids O(N) Snapshot work on every metrics scrape. A single
+	// atomic.Value holds both the snapshot and its timestamp so readers
+	// never observe a mismatched pair.
+	cachedAgg  atomic.Value // bulkheadSnapshotCache
 	allowedSet map[string]struct{}
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+}
+
+type bulkheadSnapshotCache struct {
+	snapshot PublisherSnapshot
+	at       time.Time
 }
 
 // allowedSources is the closed set of webhook sources. Unknown sources are
@@ -80,50 +90,59 @@ func (b *BulkheadPublisher) normalizeSource(source string) string {
 	return "other"
 }
 
+// GetOrCreateSource returns the per-source queue, creating it on first
+// use. It returns nil once the bulkhead is closed.
 func (b *BulkheadPublisher) GetOrCreateSource(source string) *SourcePublisher {
+	if b.closed.Load() {
+		return nil
+	}
 	source = b.normalizeSource(source)
+
 	b.mu.RLock()
 	sp, ok := b.sources[source]
+	if !ok && len(b.sources) >= b.maxSources && source != "other" {
+		// At capacity: fall back to the shared "other" bucket instead of
+		// leaking a queue. If "other" does not exist yet, create this
+		// queue as "other" (allowed as the last bucket).
+		if other, otherOK := b.sources["other"]; otherOK {
+			sp, ok = other, true
+		} else {
+			source = "other"
+		}
+	}
 	b.mu.RUnlock()
 	if ok {
 		return sp
 	}
-
-	// Enforce maxSources outside the write lock to avoid blocking Publish.
-	b.mu.RLock()
-	n := len(b.sources)
-	b.mu.RUnlock()
-	if n >= b.maxSources {
-		// Fall back to the shared "other" bucket instead of leaking a queue.
-		if source != "other" {
-			return b.GetOrCreateSource("other")
-		}
-		// "other" itself is full: return the existing one (must exist) or fail open.
-		b.mu.RLock()
-		defer b.mu.RUnlock()
-		if sp, ok := b.sources["other"]; ok {
-			return sp
-		}
-		// Extremely early race: create inline.
+	if b.closed.Load() {
+		return nil
 	}
 
 	queue := NewAsyncPublisherWithOptions(b.inner, b.bufferPerSource, b.logger, b.options)
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
+	if b.closed.Load() {
+		b.mu.Unlock()
+		_ = queue.Close()
+		return nil
+	}
 	if sp, ok = b.sources[source]; ok {
+		b.mu.Unlock()
 		_ = queue.Close()
 		return sp
 	}
 	if len(b.sources) >= b.maxSources && source != "other" {
-		_ = queue.Close()
-		if sp, ok := b.sources["other"]; ok {
-			return sp
+		if other, otherOK := b.sources["other"]; otherOK {
+			b.mu.Unlock()
+			_ = queue.Close()
+			return other
 		}
-		// Still allow creation of "other" as the last bucket.
+		// Still allow creation of "other" as the last bucket; the
+		// freshly created queue is inserted below (not closed).
 		source = "other"
-		if sp, ok := b.sources[source]; ok {
+		if sp, ok = b.sources[source]; ok {
+			b.mu.Unlock()
+			_ = queue.Close()
 			return sp
 		}
 	}
@@ -133,65 +152,81 @@ func (b *BulkheadPublisher) GetOrCreateSource(source string) *SourcePublisher {
 		source: source,
 	}
 	b.sources[source] = sp
+	b.mu.Unlock()
 
 	b.logger.Info("bulkhead source queue created", "source", source, "buffer", b.bufferPerSource)
 	return sp
 }
 
 func (b *BulkheadPublisher) Publish(ctx context.Context, source string, body []byte, headers map[string]string) error {
+	if b.closed.Load() {
+		return ErrQueueClosed
+	}
 	sp := b.GetOrCreateSource(source)
+	if sp == nil {
+		return ErrQueueClosed
+	}
 	// Single enqueue attempt: AsyncPublisher.Publish already enforces
 	// hard/soft backpressure atomically. The old double Snapshot() (here +
 	// inside) cost 2-3 mutex takes per webhook.
 	err := sp.queue.Publish(ctx, sp.source, body, headers)
 	if err != nil {
 		if b.options.Hooks.OnPublish != nil {
-			b.options.Hooks.OnPublish(safeContext(ctx), sp.source, "failed", sp.queue.Snapshot())
+			// Zero snapshot: hooks must not rely on it (the in-repo
+			// consumer ignores it); avoids a statsMu lock on the
+			// request goroutine per publish.
+			b.options.Hooks.OnPublish(safeContext(ctx), sp.source, "failed", PublisherSnapshot{})
 		}
 		return err
 	}
 
 	if b.options.Hooks.OnPublish != nil {
-		// Emit "queued" without a second Snapshot when backpressure is off.
-		b.options.Hooks.OnPublish(safeContext(ctx), sp.source, "queued", sp.queue.Snapshot())
+		b.options.Hooks.OnPublish(safeContext(ctx), sp.source, "queued", PublisherSnapshot{})
 	}
 	return nil
 }
 
 func (b *BulkheadPublisher) Close() error {
-	// Snapshot under RLock, close outside the lock so Publish/GetOrCreateSource
-	// aren't blocked for the full drain duration.
-	b.mu.RLock()
-	queues := make([]*SourcePublisher, 0, len(b.sources))
-	for _, sp := range b.sources {
-		queues = append(queues, sp)
-	}
-	b.mu.RUnlock()
-
-	var errs []error
-	for _, sp := range queues {
-		if err := sp.queue.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("source %s: %w", sp.source, err))
-			b.logger.Error("bulkhead source queue close failed", "source", sp.source, "error", err)
+	b.closeOnce.Do(func() {
+		// Mark closed under the write lock before snapshotting so no new
+		// queue can be inserted after the snapshot (it would leak workers).
+		b.mu.Lock()
+		b.closed.Store(true)
+		queues := make([]*SourcePublisher, 0, len(b.sources))
+		for _, sp := range b.sources {
+			queues = append(queues, sp)
 		}
-	}
+		b.mu.Unlock()
 
-	if len(errs) == 0 {
-		return nil
-	}
-	if len(errs) == 1 {
-		return errs[0]
-	}
-	return fmt.Errorf("multiple close errors: %v", errs)
+		// Close outside the lock (Publish/GetOrCreateSource aren't blocked
+		// for the drain), concurrently: drains are independent and each
+		// queue bounds its own wait.
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var errs []error
+		for _, sp := range queues {
+			wg.Add(1)
+			go func(sp *SourcePublisher) {
+				defer wg.Done()
+				if err := sp.queue.Close(); err != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("source %s: %w", sp.source, err))
+					mu.Unlock()
+					b.logger.Error("bulkhead source queue close failed", "source", sp.source, "error", err)
+				}
+			}(sp)
+		}
+		wg.Wait()
+		b.closeErr = errors.Join(errs...)
+	})
+	return b.closeErr
 }
 
 func (b *BulkheadPublisher) Snapshot() PublisherSnapshot {
 	// Cache aggregate for 5s so Prometheus scrapes don't pay O(N) each time.
 	if v := b.cachedAgg.Load(); v != nil {
-		if snap, ok := v.(PublisherSnapshot); ok {
-			if time.Since(time.Unix(0, b.cachedAt.Load())) < 5*time.Second {
-				return snap
-			}
+		if cached, ok := v.(bulkheadSnapshotCache); ok && time.Since(cached.at) < 5*time.Second {
+			return cached.snapshot
 		}
 	}
 	snapshots := b.SourceSnapshots()
@@ -209,8 +244,7 @@ func (b *BulkheadPublisher) Snapshot() PublisherSnapshot {
 	if aggregate.RecentSamples > 0 {
 		aggregate.FailureRatio = clampRatio(weightedFailures / float64(aggregate.RecentSamples))
 	}
-	b.cachedAgg.Store(aggregate)
-	b.cachedAt.Store(time.Now().UnixNano())
+	b.cachedAgg.Store(bulkheadSnapshotCache{snapshot: aggregate, at: time.Now()})
 	return aggregate
 }
 

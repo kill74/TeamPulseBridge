@@ -259,26 +259,11 @@ resource "kubernetes_network_policy" "app_egress" {
   }
 }
 
-# ClusterRoleBinding for PSP
-resource "kubernetes_cluster_role_binding" "psp_restricted" {
-  count = var.manage_kubernetes_security_resources && var.enable_pod_security_policy ? 1 : 0
-
-  metadata {
-    name = "${var.app_name}-psp-all-serviceaccounts"
-  }
-
-  role_ref {
-    api_group = "rbac.authorization.k8s.io"
-    kind      = "ClusterRole"
-    name      = "edit"
-  }
-
-  subject {
-    kind      = "Group"
-    name      = "system:serviceaccounts"
-    api_group = "rbac.authorization.k8s.io"
-  }
-}
+# NOTE: no PSP ClusterRoleBinding is created here. Pod Security Standards
+# (namespace pod-security labels) enforce pod restrictions instead; binding
+# the "edit" ClusterRole to system:serviceaccounts would grant every service
+# account cluster-wide edit rights. var.enable_pod_security_policy is kept
+# for tfvars compatibility but no longer provisions RBAC.
 
 # Service account key for application
 resource "google_service_account_key" "app_key" {

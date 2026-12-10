@@ -48,6 +48,11 @@ type Store interface {
 type FileStore struct {
 	path string
 	mu   sync.RWMutex
+	// retryCounts indexes eventID -> last RetryCount so Save can preserve
+	// the retry budget on re-saves in O(1) instead of scanning the whole
+	// file per save. Built once at construction; maintained under mu by
+	// Save/Delete/UpdateRetryCount. Assumes a single writer process.
+	retryCounts map[string]int
 }
 
 func NewFileStore(path string) (*FileStore, error) {
@@ -59,7 +64,51 @@ func NewFileStore(path string) (*FileStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("create failed event store dir: %w", err)
 	}
-	return &FileStore{path: path}, nil
+	s := &FileStore{path: path, retryCounts: make(map[string]int)}
+	if err := s.buildRetryIndexLocked(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// buildRetryIndexLocked scans the existing file once (last occurrence
+// wins, matching ListRecent dedup) to seed retryCounts. Called only at
+// construction, before the store is published.
+func (s *FileStore) buildRetryIndexLocked() error {
+	f, err := os.Open(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open failed event store index scan: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var event FailedEvent
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			continue
+		}
+		if event.EventID != "" {
+			s.retryCounts[event.EventID] = event.RetryCount
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan failed event store index: %w", err)
+	}
+	return nil
+}
+
+func (s *FileStore) ensureRetryIndexLocked() {
+	if s.retryCounts == nil {
+		s.retryCounts = make(map[string]int)
+	}
 }
 
 func (s *FileStore) Save(_ context.Context, in SaveInput) (FailedEvent, error) {
@@ -95,13 +144,22 @@ func (s *FileStore) Save(_ context.Context, in SaveInput) (FailedEvent, error) {
 		Body:        append([]byte(nil), in.Body...),
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Preserve the retry budget on DLQ re-saves of the same event, mirroring
+	// the Postgres ON CONFLICT path (retry_count + 1) instead of appending a
+	// fresh record with RetryCount 0 that resets the scheduler's backoff
+	// budget. O(1) via the in-memory retry index (last occurrence wins).
+	s.ensureRetryIndexLocked()
+	if existingCount, ok := s.retryCounts[eventID]; ok {
+		record.RetryCount = existingCount + 1
+	}
+
 	line, err := json.Marshal(record)
 	if err != nil {
 		return FailedEvent{}, fmt.Errorf("marshal failed event: %w", err)
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -117,6 +175,7 @@ func (s *FileStore) Save(_ context.Context, in SaveInput) (FailedEvent, error) {
 	if err := f.Sync(); err != nil {
 		return FailedEvent{}, fmt.Errorf("sync failed event store: %w", err)
 	}
+	s.retryCounts[eventID] = record.RetryCount
 
 	return record, nil
 }
@@ -254,7 +313,12 @@ func (s *FileStore) Delete(_ context.Context, eventID string) error {
 		return ErrNotFound
 	}
 
-	return s.rewriteFileLocked(filtered)
+	if err := s.rewriteFileLocked(filtered); err != nil {
+		return err
+	}
+	s.ensureRetryIndexLocked()
+	delete(s.retryCounts, eventID)
+	return nil
 }
 
 func (s *FileStore) UpdateRetryCount(_ context.Context, eventID string, retryCount int) error {
@@ -272,11 +336,17 @@ func (s *FileStore) UpdateRetryCount(_ context.Context, eventID string, retryCou
 	}
 
 	found := false
+	now := time.Now().UTC()
 	for i := range events {
 		if events[i].EventID == eventID {
 			events[i].RetryCount = retryCount
+			// Refresh the attempt timestamp so the scheduler's backoff
+			// measures elapsed time since this attempt, not since the
+			// event first failed (Postgres sets failed_at = NOW() too).
+			// Update every occurrence: append-only re-saves can leave
+			// duplicates and readers disagree on first- vs last-wins.
+			events[i].FailedAt = now
 			found = true
-			break
 		}
 	}
 
@@ -284,7 +354,12 @@ func (s *FileStore) UpdateRetryCount(_ context.Context, eventID string, retryCou
 		return ErrNotFound
 	}
 
-	return s.rewriteFileLocked(events)
+	if err := s.rewriteFileLocked(events); err != nil {
+		return err
+	}
+	s.ensureRetryIndexLocked()
+	s.retryCounts[eventID] = retryCount
+	return nil
 }
 
 // readAllLocked reads all events from the file. Must be called while holding s.mu.
@@ -321,9 +396,18 @@ func (s *FileStore) readAllLocked() ([]FailedEvent, error) {
 // rewriteFileLocked atomically rewrites the file with the given events. Must be called while holding s.mu.
 func (s *FileStore) rewriteFileLocked(events []FailedEvent) error {
 	tmpPath := s.path + ".tmp"
-	f, err := os.Create(tmpPath)
+	// 0600 from creation: os.Create would use 0666&^umask (world-readable),
+	// leaking failed-event bodies (webhook payloads) to other local users.
+	// Chmod also tightens a pre-existing loose tmp file, since OpenFile's
+	// perm only applies when the file is first created.
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp file: %w", err)
 	}
 
 	enc := json.NewEncoder(f)
@@ -345,6 +429,21 @@ func (s *FileStore) rewriteFileLocked(events []FailedEvent) error {
 	}
 	if err := os.Rename(tmpPath, s.path); err != nil {
 		return fmt.Errorf("rename temp file: %w", err)
+	}
+	// Fsync the parent directory so the rename itself survives a crash;
+	// syncing only the file's contents does not guarantee the new name.
+	return syncParentDir(s.path)
+}
+
+// syncParentDir fsyncs the directory containing path.
+func syncParentDir(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("open parent dir: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync parent dir: %w", err)
 	}
 	return nil
 }

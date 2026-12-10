@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -291,4 +292,113 @@ func (c *clock) Add(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
+}
+
+func TestClientIPFromRequestXFFWalkSkipsTrustedHops(t *testing.T) {
+	trusted := parseCIDRs([]string{"10.0.0.0/8"})
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		xRealIP    string
+		want       string
+	}{
+		{
+			name:       "spoofed first entry ignored",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "1.2.3.4, 5.6.7.8",
+			want:       "5.6.7.8",
+		},
+		{
+			name:       "trusted hops skipped right to left",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "9.9.9.9, 10.0.0.2, 10.0.0.3",
+			want:       "9.9.9.9",
+		},
+		{
+			name:       "all trusted returns leftmost",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "10.0.0.2, 10.0.0.3",
+			want:       "10.0.0.2",
+		},
+		{
+			name:       "xff present ignores x-real-ip",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "5.6.7.8",
+			xRealIP:    "9.9.9.9",
+			want:       "5.6.7.8",
+		},
+		{
+			name:       "x-real-ip fallback when xff absent",
+			remoteAddr: "10.0.0.1:1234",
+			xRealIP:    "9.9.9.9",
+			want:       "9.9.9.9",
+		},
+		{
+			name:       "untrusted remote ignores both headers",
+			remoteAddr: "198.51.100.7:1234",
+			xff:        "5.6.7.8",
+			xRealIP:    "9.9.9.9",
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "invalid xff entries skipped",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "9.9.9.9, not-an-ip",
+			want:       "9.9.9.9",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if tc.xRealIP != "" {
+				req.Header.Set("X-Real-IP", tc.xRealIP)
+			}
+			if got := ClientIPFromRequest(req, trusted); got != tc.want {
+				t.Fatalf("ClientIPFromRequest() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCleanupStaleNeverEvictsCurrentWindow(t *testing.T) {
+	clk := &clock{t: time.Unix(1700001000, 0)}
+	// cleanupEveryN=1 forces the opportunistic sweep on every Allow.
+	limiter := NewIPRateLimiter(clk.Now, time.Minute, 1)
+	defer limiter.Stop()
+
+	for i := 0; i < 5000; i++ {
+		key := "key-" + strconv.Itoa(i)
+		if i == 0 {
+			key = "victim"
+			// Exhaust the victim's budget in the current window.
+			for j := 0; j < 3; j++ {
+				limiter.Allow(key, 3)
+			}
+			continue
+		}
+		limiter.Allow(key, 100)
+	}
+
+	limiter.CleanupStale()
+	maybeVictimBlocked := !limiter.Allow("victim", 3)
+	if !maybeVictimBlocked {
+		t.Fatal("current-window counter was reset by cleanup; victim should still be blocked")
+	}
+
+	clk.Add(2 * time.Minute)
+	limiter.CleanupStale()
+	total := 0
+	for _, sh := range limiter.shards {
+		sh.mu.Lock()
+		total += len(sh.entries)
+		sh.mu.Unlock()
+	}
+	if total != 0 {
+		t.Fatalf("expected all expired entries swept, got %d remaining", total)
+	}
 }

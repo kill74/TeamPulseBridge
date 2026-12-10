@@ -214,6 +214,48 @@ func TestScheduler_MaxRetries(t *testing.T) {
 	mu.Unlock()
 }
 
+// panicPublisher simulates a buggy downstream that panics inside Publish.
+type panicPublisher struct{}
+
+func (panicPublisher) Publish(_ context.Context, _ string, _ []byte, _ map[string]string) error {
+	panic("publisher boom")
+}
+
+func (panicPublisher) Close() error                        { return nil }
+func (panicPublisher) HealthCheck(_ context.Context) error { return nil }
+
+func TestScheduler_ProcessRetriesRecoversPanic(t *testing.T) {
+	store := &mockStore{
+		events: []failstore.FailedEvent{
+			{
+				EventID:    "event-panic",
+				Source:     "github",
+				Body:       []byte(`{"id":1}`),
+				FailedAt:   time.Now().Add(-1 * time.Hour),
+				RetryCount: 0,
+			},
+		},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := NewScheduler(store, panicPublisher{}, logger, SchedulerOptions{
+		MaxRetries: 3,
+		Interval:   time.Millisecond,
+		Workers:    1,
+	})
+
+	// The panic in the retry goroutine must be recovered (and logged), not
+	// propagate and crash processRetries / the scheduler tick loop.
+	assert.NotPanics(t, func() {
+		s.processRetries(context.Background())
+	})
+
+	// The event was neither deleted nor counted as retried.
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.events, 1)
+	assert.Equal(t, 0, store.events[0].RetryCount)
+}
+
 func TestScheduler_Stop(t *testing.T) {
 	store := &mockStore{}
 	pub := &mockPublisher{}

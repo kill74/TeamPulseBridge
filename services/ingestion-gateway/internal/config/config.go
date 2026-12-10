@@ -106,6 +106,7 @@ type Config struct {
 	ChaosLatencyRate                  float64
 	ChaosLatencyMinMs                 int
 	ChaosLatencyMaxMs                 int
+	UISmokeTestEnabled                bool
 }
 
 func LoadFromEnv() Config {
@@ -177,8 +178,8 @@ func LoadFromEnv() Config {
 		PubSubMaxOutstandingMessages:      intOrDefault("PUBSUB_MAX_OUTSTANDING_MESSAGES", 2000),
 		PubSubMaxOutstandingBytes:         intOrDefault("PUBSUB_MAX_OUTSTANDING_BYTES", 104857600),
 		PubSubFlowControlBehavior:         envOrDefault("PUBSUB_FLOW_CONTROL_BEHAVIOR", "signal_error"),
-		PubSubBatchDelayMs:                intOrDefault("PUBSUB_BATCH_DELAY_MS", 20),
-		PubSubBatchCountThreshold:         intOrDefault("PUBSUB_BATCH_COUNT_THRESHOLD", 500),
+		PubSubBatchDelayMs:                intOrDefault("PUBSUB_BATCH_DELAY_MS", 5),
+		PubSubBatchCountThreshold:         intOrDefault("PUBSUB_BATCH_COUNT_THRESHOLD", 128),
 		PubSubBatchByteThreshold:          intOrDefault("PUBSUB_BATCH_BYTE_THRESHOLD", 1048576),
 		CircuitBreakerThreshold:           intOrDefault("CIRCUIT_BREAKER_THRESHOLD", 25),
 		CircuitBreakerRecoverySec:         intOrDefault("CIRCUIT_BREAKER_RECOVERY_SEC", 8),
@@ -197,6 +198,7 @@ func LoadFromEnv() Config {
 		ChaosLatencyRate:                  floatOrDefault("CHAOS_LATENCY_RATE", 0.0),
 		ChaosLatencyMinMs:                 intOrDefault("CHAOS_LATENCY_MIN_MS", 100),
 		ChaosLatencyMaxMs:                 intOrDefault("CHAOS_LATENCY_MAX_MS", 500),
+		UISmokeTestEnabled:                boolOrDefault("UI_SMOKE_TEST_ENABLED", false),
 	}
 }
 
@@ -207,6 +209,7 @@ func floatOrDefault(key string, fallback float64) float64 {
 	}
 	f, err := strconv.ParseFloat(v, 64)
 	if err != nil {
+		slog.Warn("invalid float config, using default", "key", key, "value", v, "default", fallback)
 		return fallback
 	}
 	return f
@@ -219,6 +222,12 @@ func (c Config) Validate() error {
 	port, err := strconv.Atoi(c.Port)
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("PORT must be a valid TCP port (1-65535), got %q", c.Port)
+	}
+	if !IsNonProdEnvironment(c.Environment) && !c.AdminAuthEnabled {
+		return fmt.Errorf("ADMIN_AUTH_ENABLED must be true in production-like environments, got ENVIRONMENT=%q", c.Environment)
+	}
+	if !IsNonProdEnvironment(c.Environment) && c.ChaosEnabled {
+		return fmt.Errorf("CHAOS_ENABLED must be false in production-like environments, got ENVIRONMENT=%q", c.Environment)
 	}
 	if c.QueueBuffer <= 0 {
 		return fmt.Errorf("QUEUE_BUFFER must be > 0, got %d", c.QueueBuffer)
@@ -355,8 +364,12 @@ func (c Config) Validate() error {
 		}
 	}
 	for _, cidr := range c.TrustedProxyCIDRs {
-		if _, _, err := net.ParseCIDR(cidr); err != nil {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
 			return fmt.Errorf("invalid TRUSTED_PROXY_CIDRS value %q: %w", cidr, err)
+		}
+		if isWildcardCIDR(network) {
+			return fmt.Errorf("TRUSTED_PROXY_CIDRS must not contain wildcard CIDR %q", cidr)
 		}
 	}
 	if c.QueueBackend != "log" && c.QueueBackend != "pubsub" {
@@ -430,8 +443,12 @@ func (c Config) Validate() error {
 			return errors.New("ADMIN_JWT_SECRET must be at least 32 chars and not a weak/default value")
 		}
 		for _, cidr := range c.AdminAllowCIDRs {
-			if _, _, err := net.ParseCIDR(cidr); err != nil {
+			_, network, err := net.ParseCIDR(cidr)
+			if err != nil {
 				return fmt.Errorf("invalid ADMIN_ALLOW_CIDRS value %q: %w", cidr, err)
+			}
+			if isWildcardCIDR(network) {
+				return fmt.Errorf("ADMIN_ALLOW_CIDRS must not contain wildcard CIDR %q", cidr)
 			}
 		}
 		if !IsNonProdEnvironment(c.Environment) && len(c.AdminAllowCIDRs) == 0 {
@@ -492,7 +509,28 @@ func (c Config) Validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required secrets: %s", strings.Join(missing, ", "))
 	}
+	providerSecrets := []struct {
+		env   string
+		value string
+	}{
+		{"SLACK_SIGNING_SECRET", c.SlackSigningSecret},
+		{"GITHUB_WEBHOOK_SECRET", c.GitHubWebhookSecret},
+		{"GITLAB_WEBHOOK_TOKEN", c.GitLabWebhookToken},
+		{"TEAMS_CLIENT_STATE", c.TeamsClientState},
+	}
+	for _, provider := range providerSecrets {
+		if len(provider.value) < 16 || isWeakSecret(provider.value) {
+			return fmt.Errorf("%s must be at least 16 chars and not a weak/default value", provider.env)
+		}
+	}
 	return nil
+}
+
+// isWildcardCIDR reports whether a parsed CIDR covers every address
+// (0.0.0.0/0 or ::/0), which must never be trusted or allowlisted.
+func isWildcardCIDR(network *net.IPNet) bool {
+	ones, _ := network.Mask.Size()
+	return ones == 0
 }
 
 func envOrDefault(key, fallback string) string {
@@ -526,6 +564,7 @@ func boolOrDefault(key string, fallback bool) bool {
 	if v == "0" || v == "false" || v == "no" || v == "n" {
 		return false
 	}
+	slog.Warn("invalid boolean config, using default", "key", key, "value", os.Getenv(key), "default", fallback)
 	return fallback
 }
 
@@ -578,15 +617,16 @@ func parseSourceRateLimits(raw string) map[string]int {
 	return result
 }
 
+// IsNonProdEnvironment reports whether env names a known non-production
+// environment. Matching is exact (case-insensitive, trimmed): substring
+// matching would misclassify names like "integration-test" or "prod-test"
+// as safe. Empty/unknown values are prod-like (fail-closed).
 func IsNonProdEnvironment(env string) bool {
-	v := strings.ToLower(strings.TrimSpace(env))
-	if v == "" {
-		return false
-	}
-	if strings.Contains(v, "dev") || strings.Contains(v, "test") || strings.Contains(v, "local") || strings.Contains(v, "ci") {
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "dev", "development", "test", "testing", "local", "ci", "staging", "sandbox":
 		return true
 	}
-	return v == "staging" || v == "sandbox"
+	return false
 }
 
 func isWeakSecret(secret string) bool {

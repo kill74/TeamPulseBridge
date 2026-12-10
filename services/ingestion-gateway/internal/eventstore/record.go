@@ -105,18 +105,21 @@ func BuildRecord(in SaveInput) (Record, error) {
 	}, nil
 }
 
+// providerEventIDHeaderCandidates are checked in order for a stable
+// provider event identifier. Package-level: providerEventID runs per row.
+var providerEventIDHeaderCandidates = []string{
+	"X-Event-ID",
+	"X-GitHub-Delivery",
+	"X-Gitlab-Event-UUID",
+	"X-GitLab-Event-UUID",
+	"X-Slack-Retry-Num",
+	"X-Request-Id",
+	"X-Request-ID",
+	"event_id",
+}
+
 func providerEventID(headers map[string]string) string {
-	candidates := []string{
-		"X-Event-ID",
-		"X-GitHub-Delivery",
-		"X-Gitlab-Event-UUID",
-		"X-GitLab-Event-UUID",
-		"X-Slack-Retry-Num",
-		"X-Request-Id",
-		"X-Request-ID",
-		"event_id",
-	}
-	for _, key := range candidates {
+	for _, key := range providerEventIDHeaderCandidates {
 		if value := strings.TrimSpace(headers[key]); value != "" {
 			return value
 		}

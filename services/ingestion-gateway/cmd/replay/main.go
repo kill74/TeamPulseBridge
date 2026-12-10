@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +104,10 @@ func runReplay() int {
 	return 0
 }
 
+// maxReplayFileBytes caps replay input files (16 MiB); webhook bodies are
+// capped at 1 MiB upstream, so anything larger is operator error/abuse.
+const maxReplayFileBytes = 16 << 20
+
 func loadEventFromFile(path, sourceOverride string, headerOverrides map[string]string) (replay.Event, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -116,12 +121,29 @@ func loadEventFromFile(path, sourceOverride string, headerOverrides map[string]s
 	if err != nil {
 		return replay.Event{}, apperr.New("cmd.replay.loadFile", apperr.CodeReplayReadFailed, "cannot determine working directory", err)
 	}
-	if !strings.HasPrefix(resolvedPath, cwd) {
+	// Resolve cwd through symlinks too (e.g. /tmp -> /private/tmp on macOS,
+	// or a symlinked project dir): comparing a fully-resolved file path
+	// against an unresolved cwd both rejects valid in-tree files and, via
+	// prefix matching, can accept sibling trees.
+	resolvedCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return replay.Event{}, apperr.New("cmd.replay.loadFile", apperr.CodeReplayReadFailed, "cannot resolve working directory symlinks", err)
+	}
+	// Containment via Rel, not string prefix: HasPrefix(path, cwd) accepts
+	// sibling directories such as "<cwd>-evil/file". Rel escapes the tree
+	// exactly when it is ".." or starts with "../".
+	rel, err := filepath.Rel(resolvedCwd, resolvedPath)
+	if err != nil {
 		return replay.Event{}, apperr.New("cmd.replay.loadFile", apperr.CodeReplayReadFailed,
 			"file path must be within current directory",
-			fmt.Errorf("path %q not under %q", resolvedPath, cwd))
+			fmt.Errorf("cannot relate path %q to %q: %w", resolvedPath, resolvedCwd, err))
 	}
-	raw, err := os.ReadFile(resolvedPath)
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return replay.Event{}, apperr.New("cmd.replay.loadFile", apperr.CodeReplayReadFailed,
+			"file path must be within current directory",
+			fmt.Errorf("path %q not under %q", resolvedPath, resolvedCwd))
+	}
+	raw, err := readReplayFile(resolvedPath)
 	if err != nil {
 		return replay.Event{}, apperr.New("cmd.replay.loadFile", apperr.CodeReplayReadFailed, "read replay file failed", err)
 	}
@@ -130,6 +152,37 @@ func loadEventFromFile(path, sourceOverride string, headerOverrides map[string]s
 		return replay.Event{}, apperr.New("cmd.replay.loadFile", apperr.CodeReplayInputInvalid, "invalid replay input", err)
 	}
 	return event, nil
+}
+
+// readReplayFile reads path capped at maxReplayFileBytes: the Stat check
+// rejects oversized files cheaply, and LimitReader(+1) bounds the read if
+// the file grows (or lies about its size) between Stat and Read.
+func readReplayFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxReplayFileBytes {
+		return nil, fmt.Errorf("replay file %q is %d bytes, exceeds %d byte limit", path, info.Size(), maxReplayFileBytes)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("replay file %q is not a regular file", path)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxReplayFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxReplayFileBytes {
+		return nil, fmt.Errorf("replay file %q exceeds %d byte limit", path, maxReplayFileBytes)
+	}
+	return raw, nil
 }
 
 func loadEventFromStore(cfg config.Config, eventID string, headerOverrides map[string]string) (replay.Event, error) {

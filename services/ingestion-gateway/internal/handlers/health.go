@@ -102,6 +102,15 @@ func (h *HealthChecker) Healthz(w http.ResponseWriter, r *http.Request) {
 	writeHealthJSON(w, resp)
 }
 
+// Livez is a liveness probe: it reports only that the process is up. It
+// must never depend on downstream components (queue, Redis, stores), so a
+// dependency outage cannot make an orchestrator restart a healthy process.
+func (h *HealthChecker) Livez(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
 func writeHealthJSON(w http.ResponseWriter, resp healthResponse) {
 	w.Header().Set("Content-Type", "application/json")
 	statusCode := http.StatusOK
@@ -163,7 +172,7 @@ func (h *HealthChecker) computeHealth(ctx context.Context) healthResponse {
 			overallStatus = "degraded"
 			// Fill missing with timeout status.
 			if _, ok := components["queue"]; !ok {
-				components["queue"] = componentHealth{Status: "error", Error: "health check timeout"}
+				components["queue"] = componentHealth{Status: "error", Error: "unavailable"}
 			}
 			i = expected // break
 		case <-ctx.Done():
@@ -182,8 +191,11 @@ func (h *HealthChecker) computeHealth(ctx context.Context) healthResponse {
 func (h *HealthChecker) Readyz(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
+	// Dependency errors are reported generically: err.Error() can leak
+	// internal addresses/topology to unauthenticated probe callers. Log
+	// detail belongs in server logs, not the response body.
 	if h.publisher == nil {
-		writeReadyzError(w, "publisher not configured")
+		writeReadyzError(w, "unavailable")
 		return
 	}
 
@@ -191,13 +203,13 @@ func (h *HealthChecker) Readyz(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if err := h.publisher.HealthCheck(checkCtx); err != nil {
-		writeReadyzError(w, "queue health check failed: "+err.Error())
+		writeReadyzError(w, "unavailable")
 		return
 	}
 
 	if h.redisClient != nil {
 		if err := h.redisClient.Ping(checkCtx); err != nil {
-			writeReadyzError(w, "redis health check failed: "+err.Error())
+			writeReadyzError(w, "unavailable")
 			return
 		}
 	}
@@ -219,7 +231,7 @@ func (h *HealthChecker) checkQueue(ctx context.Context) componentHealth {
 	if h.publisher == nil {
 		return componentHealth{
 			Status: "disabled",
-			Error:  "publisher not configured",
+			Error:  "unavailable",
 		}
 	}
 
@@ -230,7 +242,7 @@ func (h *HealthChecker) checkQueue(ctx context.Context) componentHealth {
 		return componentHealth{
 			Status:    "error",
 			LatencyMs: latency,
-			Error:     err.Error(),
+			Error:     "unavailable",
 		}
 	}
 
@@ -248,7 +260,7 @@ func (h *HealthChecker) checkFailStore(ctx context.Context) componentHealth {
 	if err != nil {
 		return componentHealth{
 			Status: "error",
-			Error:  err.Error(),
+			Error:  "unavailable",
 		}
 	}
 
@@ -271,7 +283,7 @@ func (h *HealthChecker) checkRedis(ctx context.Context) componentHealth {
 		return componentHealth{
 			Status:    "error",
 			LatencyMs: latency,
-			Error:     err.Error(),
+			Error:     "unavailable",
 		}
 	}
 

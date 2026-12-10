@@ -79,3 +79,52 @@ func TestCircuitBreakerPublisher(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "closed", cb.State())
 }
+
+// Regression: a half-open probe whose downstream enqueue is rejected with
+// ErrQueueFull must still resolve the probe (RecordSuccess). Previously
+// the early return left halfOpenInFlight stuck and wedged the breaker.
+func TestCircuitBreakerPublisherHalfOpenProbeResolvesOnQueueFull(t *testing.T) {
+	logger := slog.Default()
+	mp := &mockPublisher{err: errors.New("downstream down")}
+	cb := resilience.NewCircuitBreaker(1, 50*time.Millisecond)
+	p := queue.NewCircuitBreakerPublisher(mp, cb, logger)
+
+	err := p.Publish(context.Background(), "src", []byte("body"), nil)
+	require.Error(t, err)
+	assert.Equal(t, "open", cb.State())
+
+	// Recovery elapses; the probe gets through Allow but downstream is
+	// backpressured rather than failing.
+	time.Sleep(100 * time.Millisecond)
+	mp.err = queue.ErrQueueFull
+	err = p.Publish(context.Background(), "src", []byte("body"), nil)
+	require.ErrorIs(t, err, queue.ErrQueueFull)
+	assert.Equal(t, "closed", cb.State(), "QueueFull probe must resolve the half-open probe")
+
+	// Breaker closed again: normal publishes flow.
+	mp.err = nil
+	require.NoError(t, p.Publish(context.Background(), "src", []byte("body"), nil))
+}
+
+type panickingPublisher struct{}
+
+func (p *panickingPublisher) Publish(context.Context, string, []byte, map[string]string) error {
+	panic("downstream exploded")
+}
+
+func (p *panickingPublisher) Close() error { return nil }
+
+func (p *panickingPublisher) HealthCheck(context.Context) error { return nil }
+
+// A downstream panic must be recorded as a failure (resolving the probe)
+// and then re-panicked.
+func TestCircuitBreakerPublisherPanicRecordsFailure(t *testing.T) {
+	cb := resilience.NewCircuitBreaker(1, time.Minute)
+	p := queue.NewCircuitBreakerPublisher(&panickingPublisher{}, cb, slog.Default())
+
+	require.Panics(t, func() {
+		_ = p.Publish(context.Background(), "src", []byte("body"), nil)
+	})
+	assert.Equal(t, "open", cb.State())
+	assert.False(t, cb.Allow())
+}

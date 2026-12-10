@@ -225,15 +225,18 @@ func (h *AdminHandler) ProviderHealthSummary(w http.ResponseWriter, _ *http.Requ
 		return
 	}
 
-	names := make([]string, 0, len(sourceProvider.SourceSnapshots()))
-	for source := range sourceProvider.SourceSnapshots() {
+	// Snapshot once: previously SourceSnapshots() was called 2+N times
+	// (map allocs + per-source locks) and could return inconsistent sets.
+	snapshots := sourceProvider.SourceSnapshots()
+	names := make([]string, 0, len(snapshots))
+	for source := range snapshots {
 		names = append(names, source)
 	}
 	sort.Strings(names)
 
 	providers := make([]map[string]any, 0, len(names))
 	for _, source := range names {
-		snapshot := sourceProvider.SourceSnapshots()[source]
+		snapshot := snapshots[source]
 		status := healthStatusFromSnapshot(snapshot)
 		summary["total"]++
 		switch status {
@@ -291,6 +294,27 @@ func (h *AdminHandler) FailedEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 2s memoize: serve/304 from cache BEFORE hitting the store (the
+	// previous order fetched + previewed + marshaled everything first,
+	// so the cache saved nothing but response bytes).
+	cacheKey := "failed:" + strconv.Itoa(limit)
+	h.listMu.Lock()
+	if cached, ok := h.listCache[cacheKey]; ok && time.Since(cached.at) < 2*time.Second {
+		cachedBody := cached.body
+		h.listMu.Unlock()
+		if eTag := r.Header.Get("If-None-Match"); eTag != "" && etagFor(cachedBody) == eTag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", etagFor(cachedBody))
+		w.Header().Set("Cache-Control", "private, max-age=2")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cachedBody)
+		return
+	}
+	h.listMu.Unlock()
+
 	events, err := h.failed.ListRecent(r.Context(), limit)
 	if err != nil {
 		h.respondError(w, r, http.StatusInternalServerError, apperr.New(
@@ -320,20 +344,9 @@ func (h *AdminHandler) FailedEvents(w http.ResponseWriter, r *http.Request) {
 		"events":  summaries,
 		"summary": failedEventSummary(events),
 	})
-	// 2s memoize + ETag: Grafana/UI poll this hot path.
 	h.listMu.Lock()
 	if h.listCache == nil {
 		h.listCache = make(map[string]cachedList)
-	}
-	cacheKey := "failed:" + strconv.Itoa(limit)
-	if eTag := r.Header.Get("If-None-Match"); eTag != "" {
-		if cached, ok := h.listCache[cacheKey]; ok && time.Since(cached.at) < 2*time.Second {
-			if etagFor(cached.body) == eTag {
-				h.listMu.Unlock()
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
-		}
 	}
 	h.listCache[cacheKey] = cachedList{at: time.Now(), body: respBody}
 	h.listMu.Unlock()
@@ -951,6 +964,16 @@ func bodyPreview(body []byte, limit int) string {
 	return truncated + "...truncated"
 }
 
+// redactKeyPatterns are the quoted JSON key names whose values are masked
+// in body previews. Package-level so bodyPreview doesn't allocate the
+// slice per item.
+var redactKeyPatterns = []string{
+	`"token"`, `"secret"`, `"password"`, `"key"`, `"authorization"`,
+	`"api_key"`, `"api-key"`, `"apikey"`, `"access_token"`, `"access-token"`,
+	`"client_secret"`, `"client-secret"`, `"bearer"`, `"credential"`,
+	`"auth_token"`, `"auth-token"`, `"private_key"`, `"private-key"`,
+}
+
 func redactSecrets(s string) string {
 	type replacement struct {
 		start int
@@ -958,20 +981,23 @@ func redactSecrets(s string) string {
 	}
 	var replacements []replacement
 	lower := strings.ToLower(s)
-	patterns := []string{
-		`"token"`, `"secret"`, `"password"`, `"key"`, `"authorization"`,
-		`"api_key"`, `"api-key"`, `"apikey"`, `"access_token"`, `"access-token"`,
-		`"client_secret"`, `"client-secret"`, `"bearer"`, `"credential"`,
-		`"auth_token"`, `"auth-token"`, `"private_key"`, `"private-key"`,
-	}
-	for _, pattern := range patterns {
+	for _, pattern := range redactKeyPatterns {
 		searchStart := 0
 		for {
+			if searchStart > len(lower) {
+				break
+			}
 			idx := strings.Index(lower[searchStart:], pattern)
 			if idx == -1 {
 				break
 			}
 			idx += searchStart
+			// Lowercasing can change byte lengths for some runes, so an
+			// index into lower may not be a valid index into s.
+			if idx > len(s) {
+				searchStart = idx + len(pattern)
+				continue
+			}
 			colonIdx := strings.Index(s[idx:], ":")
 			if colonIdx == -1 {
 				searchStart = idx + len(pattern)
@@ -991,9 +1017,23 @@ func redactSecrets(s string) string {
 	if len(replacements) == 0 {
 		return s
 	}
+	// Patterns are scanned in list order, not body order (e.g. "token" is
+	// scanned before "secret" even when "secret" appears first in s), so
+	// collected ranges are not monotonic. Sort by start and skip any range
+	// that overlaps an already-emitted one or falls outside s; applying
+	// ranges unsorted made s[prev:r.start] panic on reversed ranges.
+	sort.Slice(replacements, func(i, j int) bool {
+		if replacements[i].start != replacements[j].start {
+			return replacements[i].start < replacements[j].start
+		}
+		return replacements[i].end < replacements[j].end
+	})
 	var b strings.Builder
 	prev := 0
 	for _, r := range replacements {
+		if r.start < prev || r.start < 0 || r.end > len(s) || r.end < r.start {
+			continue
+		}
 		b.WriteString(s[prev:r.start])
 		b.WriteString("[REDACTED]")
 		prev = r.end
@@ -1270,13 +1310,9 @@ func replayMode(dryRun bool) string {
 }
 
 func replayActorFromRequest(r *http.Request, jwtSecret string) string {
-	if v := strings.TrimSpace(r.Header.Get("X-Operator")); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(r.Header.Get("X-User")); v != "" {
-		return v
-	}
-
+	// Never trust X-Operator/X-User: any client (or proxy) can set them, so
+	// they would let an unauthenticated caller spoof the audit actor. Only
+	// a verified JWT claim identifies the actor; otherwise fall back to IP.
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		token := strings.TrimSpace(authz[len("Bearer "):])

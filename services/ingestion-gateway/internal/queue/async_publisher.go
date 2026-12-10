@@ -15,6 +15,10 @@ var ErrQueueFull = errors.New("publish queue is full")
 var ErrQueueClosed = errors.New("publish queue is closed")
 var ErrQueueThrottled = errors.New("publish queue is throttled")
 
+// closeDrainTimeout caps how long Close waits for workers to drain the
+// backlog. A stuck downstream must not wedge shutdown forever.
+const closeDrainTimeout = 30 * time.Second
+
 type queuedEvent struct {
 	source    string
 	body      []byte
@@ -60,6 +64,8 @@ type AsyncPublisher struct {
 	once         sync.Once
 	mu           sync.RWMutex
 	closed       bool
+	closeWait    sync.Once
+	closeErr     error
 	options      AsyncPublisherOptions
 	statsMu      sync.Mutex
 	publishStats publishWindow
@@ -88,35 +94,30 @@ func NewAsyncPublisherWithOptions(inner Publisher, buffer int, logger *slog.Logg
 	return p
 }
 
+// Publish takes ownership of body: the caller must not mutate or reuse
+// the slice after Publish returns (all in-repo callers pass freshly owned
+// slices — handler copy-out buffers, per-fetch store records). Headers
+// are cloned defensively (small map). Avoiding the body clone saves one
+// up-to-1MiB copy per event on the hot path.
 func (p *AsyncPublisher) Publish(ctx context.Context, source string, body []byte, headers map[string]string) error {
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return ErrQueueClosed
+	e := queuedEvent{
+		source:    source,
+		body:      body,
+		headers:   cloneHeaders(headers),
+		createdAt: time.Now(),
 	}
-	p.mu.RUnlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		e.deadline = deadline
+	}
 
 	// Fast path: when backpressure is disabled, skip Snapshot locks entirely.
 	if !p.options.Backpressure.Enabled {
-		e := queuedEvent{
-			source:    source,
-			body:      append([]byte(nil), body...),
-			headers:   cloneHeaders(headers),
-			createdAt: time.Now(),
-		}
-		if deadline, ok := ctx.Deadline(); ok {
-			e.deadline = deadline
-		}
-		select {
-		case p.ch <- e:
-			return nil
-		default:
-			p.emitBackpressure(ctx, source, "full", p.Snapshot())
-			return ErrQueueFull
-		}
+		return p.enqueue(ctx, source, e)
 	}
 
 	// Lock-free depth check first; only take statsMu for failure ratio when near limits.
+	// These are advisory rejections (no send); the authoritative closed check
+	// and send happen under RLock in enqueue.
 	depth, capacity := len(p.ch), cap(p.ch)
 	usage := 0.0
 	if capacity > 0 {
@@ -134,19 +135,24 @@ func (p *AsyncPublisher) Publish(ctx context.Context, source string, body []byte
 		}
 	}
 
-	e := queuedEvent{
-		source:    source,
-		body:      append([]byte(nil), body...),
-		headers:   cloneHeaders(headers),
-		createdAt: time.Now(),
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		e.deadline = deadline
+	return p.enqueue(ctx, source, e)
+}
+
+// enqueue performs the channel send while holding mu.RLock. Close sets
+// closed and closes the channel under mu.Lock, so a send can never race
+// with close(p.ch) (send-on-closed-channel panic).
+func (p *AsyncPublisher) enqueue(ctx context.Context, source string, e queuedEvent) error {
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
+		return ErrQueueClosed
 	}
 	select {
 	case p.ch <- e:
+		p.mu.RUnlock()
 		return nil
 	default:
+		p.mu.RUnlock()
 		p.emitBackpressure(ctx, source, "full", p.Snapshot())
 		return ErrQueueFull
 	}
@@ -159,8 +165,21 @@ func (p *AsyncPublisher) Close() error {
 		close(p.ch)
 		p.mu.Unlock()
 	})
-	p.wg.Wait()
-	return nil
+	// Bounded, once-only drain wait: concurrent/second Close calls block
+	// only until the first wait resolves, then return the cached result.
+	p.closeWait.Do(func() {
+		done := make(chan struct{})
+		go func() {
+			p.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(closeDrainTimeout):
+			p.closeErr = fmt.Errorf("async publisher close: timed out after %s waiting for workers to drain backlog", closeDrainTimeout)
+		}
+	})
+	return p.closeErr
 }
 
 func (p *AsyncPublisher) HealthCheck(_ context.Context) error {
@@ -212,8 +231,13 @@ func (p *AsyncPublisher) processQueuedEvent(workerID int, e queuedEvent) {
 	start := time.Now()
 	err := p.safePublish(publishCtx, workerID, e)
 	latency := time.Since(start).Seconds()
+	// Hooks run after the publish; publishCtx may already be expired
+	// (e.g. the publish consumed its whole budget). Give hooks a fresh
+	// context that keeps values but drops the dead deadline/cancel.
+	hookCtx, hookCancel := context.WithTimeout(context.WithoutCancel(publishCtx), 5*time.Second)
+	defer hookCancel()
 	if p.options.Hooks.OnPublishLatency != nil {
-		p.options.Hooks.OnPublishLatency(publishCtx, e.source, latency, err != nil)
+		p.options.Hooks.OnPublishLatency(hookCtx, e.source, latency, err != nil)
 	}
 	snapshot := p.recordPublishResult(err == nil)
 	if err != nil {
@@ -226,10 +250,10 @@ func (p *AsyncPublisher) processQueuedEvent(workerID int, e queuedEvent) {
 			"failure_ratio", snapshot.FailureRatio,
 		)
 		if p.options.Hooks.OnDLQ != nil {
-			p.options.Hooks.OnDLQ(publishCtx, e.source, e.body, e.headers, err)
+			p.options.Hooks.OnDLQ(hookCtx, e.source, e.body, e.headers, err)
 		}
 	}
-	p.emitPublish(publishCtx, e.source, resultLabel(err), snapshot)
+	p.emitPublish(hookCtx, e.source, resultLabel(err), snapshot)
 }
 
 func (p *AsyncPublisher) safePublish(ctx context.Context, workerID int, e queuedEvent) (err error) {

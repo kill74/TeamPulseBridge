@@ -76,6 +76,110 @@ func TestValidator_Validate(t *testing.T) {
 	}
 }
 
+// Declared property types must actually be enforced: a present field with
+// the wrong JSON type rejects, while null counts as present for required
+// but fails a declared type check.
+func TestValidator_EnforcesPropertyTypes(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "schema-types-*")
+	require.NoError(t, err)
+	defer os.RemoveAll(tmpDir)
+
+	schemaData := `{
+		"type": "object",
+		"required": ["event", "id", "count", "flag", "meta", "tags"],
+		"properties": {
+			"event": {"type": "string"},
+			"id": {"type": "string"},
+			"count": {"type": "number"},
+			"flag": {"type": "boolean"},
+			"meta": {"type": "object"},
+			"tags": {"type": "array"}
+		}
+	}`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "github.json"), []byte(schemaData), 0644))
+
+	v, err := NewValidator(tmpDir)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{
+			name:    "all types match",
+			body:    `{"event":"push","id":"123","count":3,"flag":true,"meta":{"a":1},"tags":["x"]}`,
+			wantErr: false,
+		},
+		{
+			name:    "string field as number rejects",
+			body:    `{"event":"push","id":123,"count":3,"flag":true,"meta":{},"tags":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "number field as string rejects",
+			body:    `{"event":"push","id":"1","count":"3","flag":true,"meta":{},"tags":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "boolean field as string rejects",
+			body:    `{"event":"push","id":"1","count":3,"flag":"yes","meta":{},"tags":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "object field as array rejects",
+			body:    `{"event":"push","id":"1","count":3,"flag":true,"meta":[],"tags":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "array field as object rejects",
+			body:    `{"event":"push","id":"1","count":3,"flag":true,"meta":{},"tags":{}}`,
+			wantErr: true,
+		},
+		{
+			name:    "null fails declared type",
+			body:    `{"event":null,"id":"1","count":3,"flag":true,"meta":{},"tags":[]}`,
+			wantErr: true,
+		},
+		{
+			name:    "missing required rejects",
+			body:    `{"event":"push","id":"1","count":3,"flag":true,"meta":{}}`,
+			wantErr: true,
+		},
+		{
+			name:    "extra undeclared fields allowed",
+			body:    `{"event":"push","id":"1","count":3,"flag":true,"meta":{},"tags":[],"extra":42}`,
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := v.Validate("github", []byte(tt.body))
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// Null counts as present for required when no type is declared.
+func TestValidator_NullPresentWithoutDeclaredType(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "schema-null-*")
+	require.NoError(t, err)
+	defer os.RemoveAll(tmpDir)
+
+	schemaData := `{"type":"object","required":["event"]}`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "github.json"), []byte(schemaData), 0644))
+
+	v, err := NewValidator(tmpDir)
+	require.NoError(t, err)
+	assert.NoError(t, v.Validate("github", []byte(`{"event":null}`)))
+	assert.Error(t, v.Validate("github", []byte(`{}`)))
+}
+
 func TestValidator_LoadSchemas_EmptyDir(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "schema-empty-*")
 	require.NoError(t, err)

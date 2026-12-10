@@ -5,7 +5,10 @@ resources:
   - ../../base
 patches:
   - path: patch-configmap.yaml
-  - path: patch-deployment.yaml
+  - target:
+      kind: Rollout
+      name: ingestion-gateway
+    path: patch-deployment.yaml
   - path: patch-hpa.yaml
 labels:
   - pairs:

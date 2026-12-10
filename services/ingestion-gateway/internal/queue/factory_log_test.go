@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -51,6 +52,22 @@ func TestBuildRuntimePublisherLogBackend(t *testing.T) {
 	}
 	if err := rp.Close(); err != nil {
 		t.Fatalf("close: %v", err)
+	}
+}
+
+// RuntimePublisher.Close joins closer errors with errors.Join so every
+// failure stays detectable via errors.Is.
+func TestRuntimePublisherCloseJoinsErrors(t *testing.T) {
+	errA := errors.New("closer a failed")
+	errB := errors.New("closer b failed")
+	r := &RuntimePublisher{closers: []func() error{
+		func() error { return errA },
+		func() error { return nil },
+		func() error { return errB },
+	}}
+	err := r.Close()
+	if !errors.Is(err, errA) || !errors.Is(err, errB) {
+		t.Fatalf("expected joined error containing both failures, got %v", err)
 	}
 }
 

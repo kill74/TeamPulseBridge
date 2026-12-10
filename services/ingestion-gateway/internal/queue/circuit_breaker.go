@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 
 	"teampulsebridge/services/ingestion-gateway/internal/platform/resilience"
@@ -18,6 +19,9 @@ type CircuitBreakerPublisher struct {
 }
 
 func NewCircuitBreakerPublisher(wrapped Publisher, breaker *resilience.CircuitBreaker, logger *slog.Logger) *CircuitBreakerPublisher {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	return &CircuitBreakerPublisher{
 		wrapped: wrapped,
 		breaker: breaker,
@@ -30,12 +34,22 @@ func (p *CircuitBreakerPublisher) Publish(ctx context.Context, source string, bo
 		p.logger.Warn("circuit breaker open, rejecting publish", "source", source)
 		return ErrCircuitOpen
 	}
+	// A panic downstream must resolve the probe (record failure) before
+	// propagating, otherwise halfOpenInFlight wedges the breaker open.
+	defer func() {
+		if r := recover(); r != nil {
+			p.breaker.RecordFailure()
+			panic(r)
+		}
+	}()
 	err := p.wrapped.Publish(ctx, source, body, headers)
 	if err != nil {
 		// Backpressure (full/throttled) is a load signal, not a downstream
 		// fault — don't trip the breaker on it or a burst amplifies into
-		// a 30s outage.
+		// a 30s outage. RecordSuccess resolves a half-open probe (the
+		// downstream responded) instead of leaving it stuck in flight.
 		if errors.Is(err, ErrQueueFull) || errors.Is(err, ErrQueueThrottled) || errors.Is(err, ErrCircuitOpen) {
+			p.breaker.RecordSuccess()
 			return fmt.Errorf("circuit breaker wrapped publish: %w", err)
 		}
 		p.breaker.RecordFailure()

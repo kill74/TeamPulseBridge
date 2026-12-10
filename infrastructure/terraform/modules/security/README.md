@@ -7,7 +7,7 @@ Defines workload identity, IAM bindings, and optional Kubernetes security contro
 - Creates service accounts for nodes, workloads, database access, and Pub/Sub.
 - Configures Workload Identity bindings between Kubernetes and GCP identities.
 - Grants least-privilege IAM roles required by runtime services.
-- Optionally applies Kubernetes RBAC, network policies, and pod security policy resources.
+- Optionally applies Kubernetes RBAC and network policies. Pod restrictions are enforced via Pod Security Standards (namespace labels), not PSP RBAC; `enable_pod_security_policy` is retained only for tfvars compatibility.
 
 ## Key Inputs
 

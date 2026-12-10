@@ -510,22 +510,77 @@ async function refreshDashboard() {
 
   renderProviderHealth(providerSummary || healthSummary);
 
+  // Rows are built with createElement/textContent: record fields
+  // (reason/path/client_ip/source/...) are attacker-influenced webhook
+  // data, so interpolating them into innerHTML would be stored XSS in
+  // the admin origin.
   if (security && security.records) {
     const tbody = document.querySelector('#securityFeedTable tbody');
     if (tbody) {
-      tbody.innerHTML = security.records.map(function(record) {
-        return '<tr><td>' + new Date(record.occurred_at).toLocaleTimeString() + '</td><td><span class="status-badge ' + normalizeStatus(record.outcome) + '">' + (record.outcome || 'unknown') + '</span></td><td>' + (record.reason || '--') + '</td><td>' + (record.path || '--') + '</td><td>' + (record.client_ip || '--') + '</td></tr>';
-      }).join('');
+      tbody.replaceChildren();
+      security.records.forEach(function(record) {
+        const row = document.createElement('tr');
+
+        const timeCell = document.createElement('td');
+        timeCell.textContent = new Date(record.occurred_at).toLocaleTimeString();
+
+        const outcomeCell = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = 'status-badge ' + normalizeStatus(record.outcome);
+        badge.textContent = record.outcome || 'unknown';
+        outcomeCell.appendChild(badge);
+
+        const reasonCell = document.createElement('td');
+        reasonCell.textContent = record.reason || '--';
+
+        const pathCell = document.createElement('td');
+        pathCell.textContent = record.path || '--';
+
+        const ipCell = document.createElement('td');
+        ipCell.textContent = record.client_ip || '--';
+
+        row.appendChild(timeCell);
+        row.appendChild(outcomeCell);
+        row.appendChild(reasonCell);
+        row.appendChild(pathCell);
+        row.appendChild(ipCell);
+        tbody.appendChild(row);
+      });
     }
   }
 
   if (failed && failed.events) {
     const tbody = document.querySelector('#failedEventsTable tbody');
     if (tbody) {
-      tbody.innerHTML = failed.events.map(function(event) {
-        const id = event.event_id || 'unknown';
-        return '<tr><td>' + id.substring(0, 8) + '...</td><td>' + (event.source || '--') + '</td><td>' + (event.reason || '--') + '</td><td>' + new Date(event.failed_at || Date.now()).toLocaleString() + '</td><td><button class="btn btn-outline btn-sm">Replay</button></td></tr>';
-      }).join('');
+      tbody.replaceChildren();
+      failed.events.forEach(function(event) {
+        const row = document.createElement('tr');
+
+        const idCell = document.createElement('td');
+        idCell.textContent = String(event.event_id || 'unknown').substring(0, 8) + '...';
+
+        const sourceCell = document.createElement('td');
+        sourceCell.textContent = event.source || '--';
+
+        const reasonCell = document.createElement('td');
+        reasonCell.textContent = event.reason || '--';
+
+        const failedAtCell = document.createElement('td');
+        failedAtCell.textContent = new Date(event.failed_at || Date.now()).toLocaleString();
+
+        const actionCell = document.createElement('td');
+        const replayButton = document.createElement('button');
+        replayButton.className = 'btn btn-outline btn-sm';
+        replayButton.textContent = 'Replay';
+        actionCell.appendChild(replayButton);
+
+        row.appendChild(idCell);
+        row.appendChild(sourceCell);
+        row.appendChild(reasonCell);
+        row.appendChild(failedAtCell);
+        row.appendChild(actionCell);
+        tbody.appendChild(row);
+      });
     }
   }
 }

@@ -118,13 +118,16 @@ func NewPubSubPublisher(ctx context.Context, projectID, topicID string, logger *
 	}
 
 	topic := client.Publisher(topicID)
-	// Production-grade bundling defaults: 20ms delay, 500 msgs, 1MiB.
+	// Bundling defaults: 5ms delay, 128 msgs, 1MiB. Workers block on
+	// res.Get, so in-flight messages ≈ worker count — a 500-msg count
+	// threshold is unreachable and every bundle would wait out the full
+	// delay; 128 is reachable under bulkhead worker counts.
 	// Overridden by WithPublishBatching when config provides values.
 	if topic.PublishSettings.DelayThreshold == 0 {
-		topic.PublishSettings.DelayThreshold = 20 * time.Millisecond
+		topic.PublishSettings.DelayThreshold = 5 * time.Millisecond
 	}
 	if topic.PublishSettings.CountThreshold == 0 {
-		topic.PublishSettings.CountThreshold = 500
+		topic.PublishSettings.CountThreshold = 128
 	}
 	if topic.PublishSettings.ByteThreshold == 0 {
 		topic.PublishSettings.ByteThreshold = 1 << 20

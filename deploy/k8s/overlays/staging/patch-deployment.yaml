@@ -1,75 +1,75 @@
-apiVersion: argoproj.io/v1alpha1
-kind: Rollout
-metadata:
-  name: ingestion-gateway
-spec:
-  replicas: 2
-  strategy:
-    canary:
-      steps:
-        - setWeight: 25
-        - pause:
-            duration: 1m
-        - analysis:
-            templates:
-              - templateName: ingestion-gateway-error-budget
-              - templateName: ingestion-gateway-queue-resilience
-              - templateName: ingestion-gateway-security-rejection
-            args:
-              - name: prometheus-address
-                value: http://prometheus.monitoring.svc.cluster.local:9090
-        - setWeight: 60
-        - pause:
-            duration: 2m
-        - analysis:
-            templates:
-              - templateName: ingestion-gateway-error-budget
-              - templateName: ingestion-gateway-queue-resilience
-              - templateName: ingestion-gateway-security-rejection
-            args:
-              - name: prometheus-address
-                value: http://prometheus.monitoring.svc.cluster.local:9090
-  template:
-    spec:
-      containers:
-        - name: ingestion-gateway
-          image: ghcr.io/kill74/teampulse-ingestion-gateway:latest
-          imagePullPolicy: IfNotPresent
-          ports:
-            - containerPort: 8080
-              name: http
-          envFrom:
-            - configMapRef:
-                name: ingestion-gateway-config
-            - secretRef:
-                name: ingestion-gateway-secrets
-          readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
-          resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 512Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            capabilities:
-              drop:
-                - ALL
+# JSON6902 patch for the ingestion-gateway Rollout.
+# A strategic-merge patch cannot merge the containers list of this CRD by
+# name, so it would replace the whole container (dropping the base image,
+# volumeMounts and startupProbe). JSON6902 replaces only the fields below;
+# the image tag comes from kustomization.yaml images: (mutable "main" in
+# staging, hence imagePullPolicy: Always below).
+- op: replace
+  path: /spec/replicas
+  value: 2
+- op: replace
+  path: /spec/strategy/canary/steps
+  value:
+    - setWeight: 25
+    - pause:
+        duration: 1m
+    - analysis:
+        templates:
+          - templateName: ingestion-gateway-error-budget
+          - templateName: ingestion-gateway-queue-resilience
+          - templateName: ingestion-gateway-security-rejection
+        args:
+          - name: prometheus-address
+            value: http://prometheus.monitoring.svc.cluster.local:9090
+    - setWeight: 60
+    - pause:
+        duration: 2m
+    - analysis:
+        templates:
+          - templateName: ingestion-gateway-error-budget
+          - templateName: ingestion-gateway-queue-resilience
+          - templateName: ingestion-gateway-security-rejection
+        args:
+          - name: prometheus-address
+            value: http://prometheus.monitoring.svc.cluster.local:9090
+- op: replace
+  path: /spec/template/spec/containers/0/imagePullPolicy
+  value: Always
+- op: replace
+  path: /spec/template/spec/containers/0/readinessProbe
+  value:
+    httpGet:
+      path: /readyz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+- op: replace
+  path: /spec/template/spec/containers/0/livenessProbe
+  value:
+    httpGet:
+      path: /livez
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+- op: replace
+  path: /spec/template/spec/containers/0/resources
+  value:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+- op: replace
+  path: /spec/template/spec/containers/0/securityContext
+  value:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    capabilities:
+      drop:
+        - ALL

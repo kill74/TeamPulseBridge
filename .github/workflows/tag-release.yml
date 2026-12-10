@@ -165,11 +165,20 @@ jobs:
             exit 1
           fi
 
+      # A PAT in secrets.RELEASE_TOKEN is required for the pushed tag to
+      # trigger the release workflow: tags pushed with the default
+      # GITHUB_TOKEN do not start downstream workflows.
       - name: Create and push tag
         shell: bash
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           VERSION="${{ github.event.inputs.version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$VERSION" -m "Release $VERSION"
-          git push origin "$VERSION"
+          if [ -n "$RELEASE_TOKEN" ]; then
+            git push "https://x-access-token:${RELEASE_TOKEN}@github.com/${{ github.repository }}.git" "$VERSION"
+          else
+            git push origin "$VERSION"
+          fi

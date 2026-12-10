@@ -265,6 +265,13 @@ func (s *FileStore) pruneExpiredLocked(ctx context.Context, now time.Time) error
 	if err != nil {
 		return fmt.Errorf("open security audit store for pruning: %w", err)
 	}
+	// OpenFile's perm only applies on creation; tighten a pre-existing
+	// loose tmp file explicitly.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod security audit store for pruning: %w", err)
+	}
 
 	writeErr := func() error {
 		defer func() {
@@ -295,7 +302,24 @@ func (s *FileStore) pruneExpiredLocked(ctx context.Context, now time.Time) error
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename security audit store: %w", err)
 	}
+	// Fsync the parent directory so the rename itself survives a crash.
+	if err := syncParentDir(s.path); err != nil {
+		return err
+	}
 	s.lastPruned = now
+	return nil
+}
+
+// syncParentDir fsyncs the directory containing path.
+func syncParentDir(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("open parent dir: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync parent dir: %w", err)
+	}
 	return nil
 }
 

@@ -4,12 +4,24 @@ on:
   push:
     paths:
       - "services/ingestion-gateway/**"
+      - "services/ingestion-gateway/Dockerfile"
+      - "services/ingestion-gateway/docker-compose.integration.yml"
+      - "docker-compose.yml"
+      - "Makefile"
+      - "go.work"
+      - "deploy/**"
       - ".github/actions/setup-ingestion-gateway-go/**"
       - ".github/workflows/ci.yml"
       - ".golangci.yml"
   pull_request:
     paths:
       - "services/ingestion-gateway/**"
+      - "services/ingestion-gateway/Dockerfile"
+      - "services/ingestion-gateway/docker-compose.integration.yml"
+      - "docker-compose.yml"
+      - "Makefile"
+      - "go.work"
+      - "deploy/**"
       - ".github/actions/setup-ingestion-gateway-go/**"
       - ".github/workflows/ci.yml"
       - ".golangci.yml"

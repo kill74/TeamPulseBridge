@@ -24,13 +24,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Advisory pre-release gate check (tag-release is the enforced gate)
+      - name: Pre-release gate check (fails on non-success required workflows)
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            // Tag pushes bypass tag-release gates by design; surface the gate
-            // state in the release summary without failing closed on timing
-            // races (workflows may still be running for this SHA).
+            // Fail closed when a required workflow completed for this SHA
+            // with a non-success conclusion. A missing completed run is
+            // only a warning: the workflow may still be running or may
+            // have been path-skipped for this SHA.
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const branch = context.payload.repository.default_branch;
@@ -40,6 +41,7 @@ jobs:
               "policy.yml", "terraform.yml", "security-scan.yml",
             ];
             const lines = [];
+            const failures = [];
             for (const file of requiredWorkflows) {
               const runs = await github.rest.actions.listWorkflowRuns({
                 owner, repo, workflow_id: file, branch, per_page: 5,
@@ -50,16 +52,21 @@ jobs:
               if (match) {
                 lines.push(`- ${file}: ${match.conclusion}`);
                 if (match.conclusion !== "success") {
+                  failures.push(`${file} concluded ${match.conclusion} for ${commitSha}.`);
                   core.warning(`${file} concluded ${match.conclusion} for ${commitSha}.`);
                 }
               } else {
                 lines.push(`- ${file}: no completed run for ${commitSha} (still running or path-skipped)`);
+                core.warning(`${file}: no completed run for ${commitSha} (still running or path-skipped).`);
               }
             }
             await core.summary
-              .addHeading("Pre-release gate state (advisory)")
+              .addHeading("Pre-release gate state")
               .addRaw(lines.join("\n") + "\n")
               .write();
+            if (failures.length > 0) {
+              core.setFailed(failures.join("\n"));
+            }
 
       - name: Build changelog entry
         id: changelog

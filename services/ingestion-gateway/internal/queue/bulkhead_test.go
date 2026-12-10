@@ -80,3 +80,20 @@ func TestBulkheadPublisherReleasesSourceCapacityAfterAsyncPublish(t *testing.T) 
 		return publisher.calls.Load() >= 2
 	}, time.Second, 10*time.Millisecond)
 }
+
+// After Close the bulkhead must reject publishes and must not hand out (or
+// create) source queues.
+func TestBulkheadPublisherAfterClose(t *testing.T) {
+	bp := queue.NewBulkheadPublisher(&countingPublisher{}, 4, slog.Default(), queue.AsyncPublisherOptions{WorkerCount: 1})
+	require.NoError(t, bp.Publish(context.Background(), "github", []byte("data"), nil))
+	require.NoError(t, bp.Close())
+	// Second Close is a no-op and must not hang.
+	require.NoError(t, bp.Close())
+
+	assert.Nil(t, bp.GetOrCreateSource("github"))
+	assert.Nil(t, bp.GetOrCreateSource("slack-new-source"))
+	err := bp.Publish(context.Background(), "github", []byte("data"), nil)
+	require.ErrorIs(t, err, queue.ErrQueueClosed)
+	err = bp.Publish(context.Background(), "brand-new-source", []byte("data"), nil)
+	require.ErrorIs(t, err, queue.ErrQueueClosed)
+}

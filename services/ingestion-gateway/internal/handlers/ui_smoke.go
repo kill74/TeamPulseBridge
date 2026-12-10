@@ -50,7 +50,12 @@ func sanitizeUISmokeHeaders(headers map[string]string) map[string]string {
 			continue
 		}
 		lower := strings.ToLower(key)
-		if lower == "authorization" || lower == "cookie" || lower == "x-operator" || lower == "x-user" {
+		// Denylist: credentials/identity headers, plus proxy/trace headers a
+		// smoke caller must never spoof into the internal request (the
+		// forwarded-for/real-ip values would poison ClientIP attribution
+		// and the request-id would forge trace correlation).
+		if lower == "authorization" || lower == "cookie" || lower == "x-operator" || lower == "x-user" ||
+			lower == "x-forwarded-for" || lower == "x-real-ip" || lower == "x-request-id" || lower == "x-real-id" {
 			continue
 		}
 		if lower == "content-type" || strings.HasPrefix(lower, "x-") {
@@ -70,6 +75,17 @@ func NewUISmokeTestProxy(wrappedHandler http.Handler, trustedProxyCIDRs []string
 	return func(w http.ResponseWriter, r *http.Request) {
 		setUISecurityHeaders(w)
 		w.Header().Set("Cache-Control", "no-store")
+
+		// The smoke proxy always issues an internal POST; accepting other
+		// methods would let a caller drive the wrapped handler with
+		// GET/PUT/DELETE semantics it never asked for.
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{
+				"error": "method not allowed",
+			})
+			return
+		}
 
 		if !allowUISmokeRequest(httpx.ClientIP(r, trustedProxyCIDRs), time.Now().UTC()) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{

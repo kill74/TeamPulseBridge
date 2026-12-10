@@ -115,10 +115,10 @@ func (h *WebhookHandler) HandleSlack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.rejectUnauthorized(w, r, "slack", signature.ValidateSlack(
+	if h.rejectUnauthorized(w, r, "slack", signature.ValidateSlackBytes(
 		h.cfg.SlackSigningSecret,
 		r.Header.Get("X-Slack-Request-Timestamp"),
-		string(body),
+		body,
 		r.Header.Get("X-Slack-Signature"),
 		time.Now().UTC(),
 		5*time.Minute,
@@ -369,15 +369,23 @@ func readBody(w http.ResponseWriter, r *http.Request) (body []byte, appErr *appe
 		bufPtr = &b
 	}
 	buf := (*bufPtr)[:0]
+	// Retain the buffer's grown backing array (tmp.Bytes()), not the
+	// pre-growth slice header: storing buf would discard every grow
+	// past 32KiB to GC on each large request and defeat the pool.
+	var tmp *bytes.Buffer
 	defer func() {
-		*bufPtr = buf[:0]
+		if tmp != nil {
+			*bufPtr = tmp.Bytes()[:0]
+		} else {
+			*bufPtr = buf[:0]
+		}
 		// Don't return oversized buffers to the pool.
 		if cap(*bufPtr) <= 2*maxRequestBodyBytes {
 			bodyBufferPool.Put(bufPtr)
 		}
 	}()
 	// Reuse via bytes.Buffer semantics without extra allocs.
-	tmp := bytes.NewBuffer(buf)
+	tmp = bytes.NewBuffer(buf)
 	n, err := io.CopyN(tmp, r.Body, maxRequestBodyBytes+1)
 	_ = n
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -462,6 +470,12 @@ func (h *WebhookHandler) recordSecurityEvent(r *http.Request, event SecurityEven
 	if h.onSecurityEvent == nil {
 		return
 	}
+	// Attribute from a verified JWT claim (AdminJWTSecret) when present,
+	// falling back to ip: inside replayActorFromRequest; never from
+	// client-supplied X-Operator/X-User headers.
+	if strings.TrimSpace(event.Actor) == "" && r != nil {
+		event.Actor = replayActorFromRequest(r, h.cfg.AdminJWTSecret)
+	}
 	h.onSecurityEvent(r, event)
 }
 
@@ -486,11 +500,14 @@ func securityActorFromRequest(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if v := strings.TrimSpace(r.Header.Get("X-Operator")); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(r.Header.Get("X-User")); v != "" {
-		return v
+	// Never trust X-Operator/X-User: any client can set them, so they would
+	// let an unauthenticated caller spoof the audit actor. This helper has
+	// no JWT secret (SecurityAuditRecord's signature is fixed for callers in
+	// cmd/server), so it must not parse unverified claims either; the
+	// verified-JWT path is replayActorFromRequest (see recordSecurityEvent).
+	// Fall back to the client IP only.
+	if ip := clientIP(r.RemoteAddr); ip != "" {
+		return "ip:" + ip
 	}
 	return ""
 }
@@ -558,15 +575,9 @@ func extractJSONField(body []byte, field string) string {
 }
 
 func fallbackEventID(source string, body []byte) string {
-	// For tiny bodies hash everything; for large bodies hash prefix+len so we
-	// don't SHA256 a full MiB on every header-less slack/teams request.
-	if len(body) <= 32*1024 {
-		sum := sha256.Sum256(body)
-		return source + "_" + hex.EncodeToString(sum[:])
-	}
-	h := sha256.New()
-	_, _ = h.Write(body[:8192])
-	_, _ = h.Write([]byte(strconv.Itoa(len(body))))
-	sum := h.Sum(nil)
-	return source + "_" + hex.EncodeToString(sum)
+	// Always hash the full body: hashing only an 8KiB prefix (+length) made
+	// distinct large bodies sharing a prefix (and length) collide to the
+	// same event ID, breaking dedup and the failed-event store.
+	sum := sha256.Sum256(body)
+	return source + "_" + hex.EncodeToString(sum[:])
 }
