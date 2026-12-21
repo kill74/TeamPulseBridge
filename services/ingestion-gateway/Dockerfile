@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 # Cross-compile for the target platform (BuildKit populates TARGETOS/
 # TARGETARCH from --platform when the ARGs are declared without defaults;
 # the shell expansions in RUN fall back to linux/amd64 when unset).
