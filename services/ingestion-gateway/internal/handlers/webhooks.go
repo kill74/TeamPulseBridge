@@ -257,29 +257,29 @@ func (h *WebhookHandler) publishAndAck(w http.ResponseWriter, r *http.Request, s
 		headers["Traceparent"] = traceparent
 	}
 	if err := h.publisher.Publish(r.Context(), source, body, headers); err != nil {
-		// Only release the dedup reservation on retriable enqueue failures so
-		// duplicates cannot slip through when the failure was terminal.
-		if errors.Is(err, queue.ErrQueueFull) || errors.Is(err, queue.ErrQueueThrottled) {
+		// Release the dedup reservation when the event definitely was not
+		// enqueued: retriable backpressure (ErrQueueFull/ErrQueueThrottled)
+		// and terminal enqueue refusal (ErrQueueClosed, e.g. during graceful
+		// shutdown). Otherwise a provider retry inside the dedup TTL would
+		// get a false 202 and the event would be silently lost.
+		if errors.Is(err, queue.ErrQueueFull) || errors.Is(err, queue.ErrQueueThrottled) || errors.Is(err, queue.ErrQueueClosed) {
 			h.forgetDedupKey(source, eventID)
 		}
 		status := http.StatusInternalServerError
 		errCode := apperr.CodePublishFailed
-		if errors.Is(err, queue.ErrQueueThrottled) {
+		retryAfter := 0
+		switch {
+		case errors.Is(err, queue.ErrQueueThrottled):
 			status = http.StatusTooManyRequests
 			errCode = apperr.CodeQueueThrottled
-			retryAfter := h.cfg.QueueThrottleRetryAfterSec
-			if retryAfter < 1 {
-				retryAfter = 2
-			}
-			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-		} else if errors.Is(err, queue.ErrQueueFull) {
+			retryAfter = h.queueThrottleRetryAfterSec()
+		case errors.Is(err, queue.ErrQueueFull):
 			status = http.StatusServiceUnavailable
 			errCode = apperr.CodeQueueFull
 			// Fail fast with an explicit backoff hint so clients don't hammer us.
-			retryAfter := h.cfg.QueueThrottleRetryAfterSec
-			if retryAfter < 1 {
-				retryAfter = 2
-			}
+			retryAfter = h.queueThrottleRetryAfterSec()
+		}
+		if retryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		}
 		appErr := apperr.New("handlers.publishAndAck", errCode, "failed to enqueue event", err)
@@ -305,6 +305,16 @@ func (h *WebhookHandler) observe(ctx context.Context, source string, status int)
 	if h.record != nil {
 		h.record(ctx, source, status)
 	}
+}
+
+// queueThrottleRetryAfterSec returns the configured Retry-After hint,
+// clamped to a sane minimum so a misconfigured 0/negative value cannot
+// produce an invalid header.
+func (h *WebhookHandler) queueThrottleRetryAfterSec() int {
+	if h.cfg.QueueThrottleRetryAfterSec < 1 {
+		return 2
+	}
+	return h.cfg.QueueThrottleRetryAfterSec
 }
 
 func (h *WebhookHandler) rejectMethod(w http.ResponseWriter, r *http.Request, source string, allowed ...string) bool {
@@ -441,13 +451,31 @@ func (h *WebhookHandler) persistFailedEvent(ctx context.Context, eventID, source
 	if h.failed == nil {
 		return
 	}
-	record, err := h.failed.Save(ctx, failstore.SaveInput{
+	input := failstore.SaveInput{
 		EventID: eventID,
 		Source:  source,
 		Reason:  reason,
 		Headers: headers,
 		Body:    body,
-	})
+	}
+	// Fire-and-forget when the store supports it: this runs on the request
+	// goroutine while returning an error response, and blocking on the
+	// failstore's fsync/DB write (up to 5s) would amplify overload exactly
+	// when the gateway is already shedding load. Worker-side persistence
+	// still happens; drops are counted and logged by the async store.
+	if async, ok := h.failed.(interface {
+		SaveAsync(context.Context, failstore.SaveInput) bool
+	}); ok {
+		if !async.SaveAsync(ctx, input) {
+			h.logger.Error("failed to enqueue failed event: async store queue full",
+				"source", source,
+				"event_id", eventID,
+				"error_code", apperr.CodeFailedEventStore,
+			)
+		}
+		return
+	}
+	record, err := h.failed.Save(ctx, input)
 	if err != nil {
 		h.logger.Error("failed to persist failed event",
 			"source", source,
@@ -474,7 +502,7 @@ func (h *WebhookHandler) recordSecurityEvent(r *http.Request, event SecurityEven
 	// falling back to ip: inside replayActorFromRequest; never from
 	// client-supplied X-Operator/X-User headers.
 	if strings.TrimSpace(event.Actor) == "" && r != nil {
-		event.Actor = replayActorFromRequest(r, h.cfg.AdminJWTSecret)
+		event.Actor = replayActorFromRequest(r, h.cfg.AdminJWTSecret, h.cfg.AdminJWTIssuer, h.cfg.AdminJWTAudience)
 	}
 	h.onSecurityEvent(r, event)
 }

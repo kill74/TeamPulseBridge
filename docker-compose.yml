@@ -4,7 +4,7 @@ services:
     container_name: teampulse-pubsub-emulator
     command: gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
     ports:
-      - '8085:8085'
+      - '127.0.0.1:8085:8085'
     profiles:
       - pubsub-local
     healthcheck:
@@ -62,11 +62,11 @@ services:
       ADMIN_AUTH_ENABLED: 'true'
       ENVIRONMENT: local
       REDIS_ADDR: redis:6379
-      DATABASE_URL: postgres://teampulse:secret@postgres:5432/teampulse?sslmode=disable
+      DATABASE_URL: postgres://teampulse:${POSTGRES_PASSWORD:-secret}@postgres:5432/teampulse?sslmode=disable
       RATE_LIMIT_BACKEND: redis
       ADMIN_JWT_ISSUER: local
       ADMIN_JWT_AUDIENCE: local
-      ADMIN_JWT_SECRET: local-dev-must-be-32-chars-long-or-more
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-local-dev-must-be-32-chars-long-or-more}
       # Dummy values so the local stack boots with REQUIRE_SECRETS=true.
       # Override via .env when using real webhook secrets.
       SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-test-slack-secret}
@@ -105,7 +105,7 @@ services:
     profiles:
       - pubsub-local
     environment:
-      DATABASE_URL: postgres://teampulse:secret@postgres:5432/teampulse?sslmode=disable
+      DATABASE_URL: postgres://teampulse:${POSTGRES_PASSWORD:-secret}@postgres:5432/teampulse?sslmode=disable
       PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
       PUBSUB_PROJECT_ID: test-project
       EVENTSTORE_PUBSUB_SUBSCRIPTION_ID: webhook-events-store
@@ -142,7 +142,7 @@ services:
     container_name: teampulse-postgres
     environment:
       POSTGRES_USER: teampulse
-      POSTGRES_PASSWORD: secret
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
       POSTGRES_DB: teampulse
     ports:
       - '127.0.0.1:5432:5432'

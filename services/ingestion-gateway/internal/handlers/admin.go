@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,10 +30,12 @@ import (
 const (
 	adminFailedEventsDefaultLimit = 20
 	adminFailedEventsMaxLimit     = 100
-	adminReplayAuditDefaultLimit  = 20
-	adminReplayAuditMaxLimit      = 100
-	adminReplayBatchMaxEvents     = 25
-	adminReplayRequestMaxBody     = 256 << 10
+	// Shared bounds for the audit-list endpoints (replay audit and security
+	// audit use identical limit semantics).
+	adminAuditDefaultLimit    = 20
+	adminAuditMaxLimit        = 100
+	adminReplayBatchMaxEvents = 25
+	adminReplayRequestMaxBody = 256 << 10
 )
 
 type AdminHandler struct {
@@ -358,33 +361,15 @@ func (h *AdminHandler) FailedEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func etagFor(body []byte) string {
-	// Cheap weak ETag: length + first/last 8 bytes hashed via FNV in caller?
-	// Use hex of length + crc-like prefix to avoid SHA over full list.
 	if len(body) == 0 {
 		return `"0"`
 	}
-	return strconv.Quote(fmt.Sprintf("%d-%d", len(body), hashBodyPrefix(body)))
-}
-
-func hashBodyPrefix(body []byte) uint32 {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	n := len(body)
-	if n > 64 {
-		n = 64
-	}
-	for i := 0; i < n; i++ {
-		h ^= uint32(body[i])
-		h *= prime32
-	}
-	for i := len(body) - 1; i >= 0 && i >= len(body)-8; i-- {
-		h ^= uint32(body[i])
-		h *= prime32
-	}
-	return h
+	// Full-body SHA-256 (truncated): hashing only a prefix/suffix let two
+	// different list bodies of equal length with matching edges collide,
+	// which served stale 304s. Lists are small (<=100 items, 2s cached),
+	// so the extra hashing cost is negligible.
+	sum := sha256.Sum256(body)
+	return strconv.Quote(fmt.Sprintf("%d-%x", len(body), sum[:8]))
 }
 
 func failedEventSummary(events []failstore.FailedEvent) map[string]any {
@@ -456,7 +441,20 @@ type replayBatchSummary struct {
 }
 
 func (h *AdminHandler) ReplayFailedEvent(w http.ResponseWriter, r *http.Request) {
-	actor := replayActorFromRequest(r, h.cfg.AdminJWTSecret)
+	// Replay mutates state: only accept POST so safe methods (GET/HEAD) can
+	// never trigger a replay via proxies, caches, or link prefetchers.
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		h.respondError(w, r, http.StatusMethodNotAllowed, apperr.New(
+			"handlers.admin.replayFailedEvent",
+			apperr.CodeMethodNotAllowed,
+			"method not allowed",
+			fmt.Errorf("method=%s allow=%s", r.Method, http.MethodPost),
+		))
+		return
+	}
+
+	actor := replayActorFromRequest(r, h.cfg.AdminJWTSecret, h.cfg.AdminJWTIssuer, h.cfg.AdminJWTAudience)
 	requestID := httpx.RequestIDFromContext(r.Context())
 
 	if status, replayErr := h.replayStoreDependencyError("handlers.admin.replayFailedEvent"); replayErr != nil {
@@ -514,6 +512,18 @@ func (h *AdminHandler) ReplayFailedEvent(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *AdminHandler) ReplayFailedEventsBatch(w http.ResponseWriter, r *http.Request) {
+	// Batch replay mutates state: only accept POST (see ReplayFailedEvent).
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		h.respondError(w, r, http.StatusMethodNotAllowed, apperr.New(
+			"handlers.admin.replayFailedEventsBatch",
+			apperr.CodeMethodNotAllowed,
+			"method not allowed",
+			fmt.Errorf("method=%s allow=%s", r.Method, http.MethodPost),
+		))
+		return
+	}
+
 	if status, replayErr := h.replayStoreDependencyError("handlers.admin.replayFailedEventsBatch"); replayErr != nil {
 		h.respondError(w, r, status, replayErr)
 		return
@@ -547,7 +557,7 @@ func (h *AdminHandler) ReplayFailedEventsBatch(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	actor := replayActorFromRequest(r, h.cfg.AdminJWTSecret)
+	actor := replayActorFromRequest(r, h.cfg.AdminJWTSecret, h.cfg.AdminJWTIssuer, h.cfg.AdminJWTAudience)
 	requestID := httpx.RequestIDFromContext(r.Context())
 	results := make([]replayExecutionResult, len(eventIDs))
 	summary := replayBatchSummary{
@@ -775,7 +785,7 @@ func (h *AdminHandler) FeatureFlags(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		actor := replayActorFromRequest(r, h.cfg.AdminJWTSecret)
+		actor := replayActorFromRequest(r, h.cfg.AdminJWTSecret, h.cfg.AdminJWTIssuer, h.cfg.AdminJWTAudience)
 		h.logger.Info("feature flag updated", "flag", req.Flag, "enabled", req.Enabled, "actor", actor)
 		if h.security != nil {
 			if _, auditErr := h.security.Save(r.Context(), securityaudit.SaveInput{
@@ -819,11 +829,11 @@ func parseFailedEventsLimit(r *http.Request) (int, error) {
 }
 
 func parseReplayAuditLimit(r *http.Request) (int, error) {
-	return parseAdminLimit(r.URL.Query().Get("limit"), adminReplayAuditDefaultLimit, adminReplayAuditMaxLimit)
+	return parseAdminLimit(r.URL.Query().Get("limit"), adminAuditDefaultLimit, adminAuditMaxLimit)
 }
 
 func parseSecurityAuditLimit(r *http.Request) (int, error) {
-	return parseAdminLimit(r.URL.Query().Get("limit"), adminReplayAuditDefaultLimit, adminReplayAuditMaxLimit)
+	return parseAdminLimit(r.URL.Query().Get("limit"), adminAuditDefaultLimit, adminAuditMaxLimit)
 }
 
 func parseAdminLimit(raw string, defaultLimit, maxLimit int) (int, error) {
@@ -1309,7 +1319,7 @@ func replayMode(dryRun bool) string {
 	return "publish"
 }
 
-func replayActorFromRequest(r *http.Request, jwtSecret string) string {
+func replayActorFromRequest(r *http.Request, jwtSecret, issuer, audience string) string {
 	// Never trust X-Operator/X-User: any client (or proxy) can set them, so
 	// they would let an unauthenticated caller spoof the audit actor. Only
 	// a verified JWT claim identifies the actor; otherwise fall back to IP.
@@ -1318,12 +1328,25 @@ func replayActorFromRequest(r *http.Request, jwtSecret string) string {
 		token := strings.TrimSpace(authz[len("Bearer "):])
 		if token != "" && jwtSecret != "" {
 			claims := jwt.MapClaims{}
+			parserOpts := []jwt.ParserOption{
+				jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+				jwt.WithExpirationRequired(),
+			}
+			// Enforce the same issuer/audience as the access middleware so a
+			// token signed with the shared secret but minted for another
+			// service is never attributed as a trusted audit actor.
+			if issuer != "" {
+				parserOpts = append(parserOpts, jwt.WithIssuer(issuer))
+			}
+			if audience != "" {
+				parserOpts = append(parserOpts, jwt.WithAudience(audience))
+			}
 			parsedToken, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (interface{}, error) {
 				if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 					return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 				}
 				return []byte(jwtSecret), nil
-			}, jwt.WithExpirationRequired())
+			}, parserOpts...)
 			if err == nil && parsedToken.Valid {
 				for _, key := range []string{"email", "sub", "preferred_username", "name"} {
 					if value := claimString(claims[key]); value != "" {

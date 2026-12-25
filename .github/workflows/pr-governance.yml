@@ -15,6 +15,7 @@ concurrency:
 jobs:
   governance:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Validate PR title (conventional commit style)

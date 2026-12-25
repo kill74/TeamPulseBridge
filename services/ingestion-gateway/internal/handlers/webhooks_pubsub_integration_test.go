@@ -41,8 +41,9 @@ func TestWebhookToPubSubIntegration(t *testing.T) {
 	defer cancel()
 
 	// Create Pub/Sub client and resources
-	pubsubClient, err := pubsubtest.NewPubSubClient(ctx, cfg)
+	pubsubClient, restoreEnv, err := pubsubtest.NewPubSubClient(ctx, cfg)
 	require.NoError(t, err, "failed to create Pub/Sub client")
+	t.Cleanup(restoreEnv)
 	t.Cleanup(func() {
 		assert.NoError(t, pubsubClient.Close())
 	})
@@ -321,8 +322,9 @@ func TestWebhookWithMiddleware(t *testing.T) {
 	defer cancel()
 
 	// Create Pub/Sub resources
-	pubsubClient, err := pubsubtest.NewPubSubClient(ctx, cfg)
+	pubsubClient, restoreEnv, err := pubsubtest.NewPubSubClient(ctx, cfg)
 	require.NoError(t, err)
+	t.Cleanup(restoreEnv)
 	t.Cleanup(func() {
 		assert.NoError(t, pubsubClient.Close())
 	})
@@ -395,7 +397,8 @@ func BenchmarkWebhookToPubSub(b *testing.B) {
 	defer cancel()
 
 	// Setup
-	pubsubClient, _ := pubsubtest.NewPubSubClient(ctx, cfg)
+	pubsubClient, restoreEnv, _ := pubsubtest.NewPubSubClient(ctx, cfg)
+	defer restoreEnv()
 	defer func() {
 		_ = pubsubClient.Close()
 	}()

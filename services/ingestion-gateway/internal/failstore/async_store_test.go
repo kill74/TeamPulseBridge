@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"teampulsebridge/services/ingestion-gateway/internal/platform/resilience"
 )
 
 // blockingStore blocks inside Save until release is closed, so tests can
@@ -89,6 +91,54 @@ func TestAsyncStoreDropSurfacesError(t *testing.T) {
 	}
 }
 
+// SaveAsync must not block the caller on a busy worker (fire-and-forget),
+// and must count drops when the queue is full.
+func TestAsyncStoreSaveAsyncDoesNotBlockAndCountsDrops(t *testing.T) {
+	inner := &blockingStore{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	a := NewAsyncStore(inner, 1)
+	ctx := context.Background()
+
+	// Occupy the worker.
+	go func() {
+		_, _ = a.Save(ctx, SaveInput{EventID: "e1", Source: "github", Reason: "r1"})
+	}()
+	<-inner.entered
+
+	// Fill the buffer via SaveAsync (must return immediately).
+	done := make(chan bool, 1)
+	go func() {
+		done <- a.SaveAsync(ctx, SaveInput{EventID: "e2", Source: "github", Reason: "r2"})
+	}()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("expected SaveAsync to enqueue into free buffer slot")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SaveAsync blocked on busy worker")
+	}
+
+	// Worker busy + buffer full: SaveAsync reports the drop without blocking.
+	dropDone := make(chan bool, 1)
+	go func() {
+		dropDone <- a.SaveAsync(ctx, SaveInput{EventID: "e3", Source: "github", Reason: "r3"})
+	}()
+	select {
+	case ok := <-dropDone:
+		if ok {
+			t.Fatal("expected SaveAsync to report drop when queue full")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SaveAsync blocked on full queue")
+	}
+	if got := a.Dropped(); got != 1 {
+		t.Fatalf("expected 1 dropped record, got %d", got)
+	}
+
+	close(inner.release)
+	a.Close()
+}
+
 func TestAsyncStoreSaveThroughAndCloseFallback(t *testing.T) {
 	inner, err := NewFileStore(filepath.Join(t.TempDir(), "failed-events.jsonl"))
 	if err != nil {
@@ -156,6 +206,85 @@ func (s *countingStore) snapshot() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.ids...)
+}
+
+// failingStore always fails, so a circuit breaker around it opens.
+type failingStore struct{}
+
+func (failingStore) Save(_ context.Context, _ SaveInput) (FailedEvent, error) {
+	return FailedEvent{}, errors.New("backend down")
+}
+
+func (failingStore) GetByID(_ context.Context, _ string) (FailedEvent, error) {
+	return FailedEvent{}, errors.New("backend down")
+}
+
+func (failingStore) ListRecent(_ context.Context, _ int) ([]FailedEvent, error) {
+	return nil, errors.New("backend down")
+}
+
+func (failingStore) Delete(_ context.Context, _ string) error { return errors.New("backend down") }
+
+func (failingStore) UpdateRetryCount(_ context.Context, _ string, _ int) error {
+	return errors.New("backend down")
+}
+
+// Reads must go through the circuit breaker too: once the backend has
+// failed enough times to open the breaker, admin/health reads fast-fail
+// instead of hammering the failing store.
+func TestCircuitBreakerStoreReadsRespectOpenBreaker(t *testing.T) {
+	breaker := resilience.NewCircuitBreaker(2, time.Hour)
+	s := NewCircuitBreakerStore(failingStore{}, breaker, nil)
+	ctx := context.Background()
+
+	// Trip the breaker with writes.
+	for i := 0; i < 2; i++ {
+		_, _ = s.Save(ctx, SaveInput{EventID: "e1", Source: "github", Reason: "r1"})
+	}
+	if breaker.State() != "open" {
+		t.Fatalf("expected breaker open, got %q", breaker.State())
+	}
+
+	calls := 0
+	wrapped := &countingReadStore{inner: failingStore{}, calls: &calls}
+	s2 := NewCircuitBreakerStore(wrapped, breaker, nil)
+
+	if _, err := s2.GetByID(ctx, "e1"); !errors.Is(err, resilience.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen from GetByID, got %v", err)
+	}
+	if _, err := s2.ListRecent(ctx, 10); !errors.Is(err, resilience.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen from ListRecent, got %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("expected no inner read calls while breaker open, got %d", calls)
+	}
+}
+
+type countingReadStore struct {
+	inner Store
+	calls *int
+}
+
+func (c *countingReadStore) Save(ctx context.Context, in SaveInput) (FailedEvent, error) {
+	return c.inner.Save(ctx, in)
+}
+
+func (c *countingReadStore) GetByID(ctx context.Context, id string) (FailedEvent, error) {
+	*c.calls++
+	return c.inner.GetByID(ctx, id)
+}
+
+func (c *countingReadStore) ListRecent(ctx context.Context, limit int) ([]FailedEvent, error) {
+	*c.calls++
+	return c.inner.ListRecent(ctx, limit)
+}
+
+func (c *countingReadStore) Delete(ctx context.Context, id string) error {
+	return c.inner.Delete(ctx, id)
+}
+
+func (c *countingReadStore) UpdateRetryCount(ctx context.Context, id string, n int) error {
+	return c.inner.UpdateRetryCount(ctx, id, n)
 }
 
 func TestAsyncStoreCloseWaitsForBufferedRecords(t *testing.T) {

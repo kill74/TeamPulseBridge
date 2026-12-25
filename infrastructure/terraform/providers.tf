@@ -4,10 +4,6 @@ terraform {
       source  = "hashicorp/google"
       version = "~> 8.5"
     }
-    google-beta = {
-      source  = "hashicorp/google-beta"
-      version = "~> 7.35"
-    }
     kubernetes = {
       source  = "hashicorp/kubernetes"
       version = "~> 3.2"

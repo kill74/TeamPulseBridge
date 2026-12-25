@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -20,6 +21,8 @@ import (
 	"teampulsebridge/services/ingestion-gateway/internal/dedup"
 	"teampulsebridge/services/ingestion-gateway/internal/failstore"
 	"teampulsebridge/services/ingestion-gateway/internal/queue"
+
+	"github.com/stretchr/testify/assert"
 )
 
 type stubPublisher struct {
@@ -190,6 +193,140 @@ func TestHandleGitHubPayloadTooLarge(t *testing.T) {
 	assertErrorCode(t, rr.Body.Bytes(), apperr.CodePayloadTooLarge)
 	if pub.calls != 0 {
 		t.Fatalf("expected no publish calls, got %d", pub.calls)
+	}
+}
+
+// All providers share readBody's size cap; each handler must reject an
+// oversized body before auth/publish.
+func TestHandleSlackPayloadTooLarge(t *testing.T) {
+	cfg := config.Config{SlackSigningSecret: "slack-secret"}
+	pub := &stubPublisher{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewWebhookHandler(cfg, pub, logger, nil)
+
+	body := bytes.Repeat([]byte("a"), maxRequestBodyBytes+1)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/slack", bytes.NewReader(body))
+	req.Header.Set("X-Slack-Request-Timestamp", fmt.Sprintf("%d", time.Now().Unix()))
+	req.Header.Set("X-Slack-Signature", slackSig("slack-secret", fmt.Sprintf("%d", time.Now().Unix()), string(body)))
+	rr := httptest.NewRecorder()
+
+	h.HandleSlack(rr, req)
+
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", rr.Code)
+	}
+	assertErrorCode(t, rr.Body.Bytes(), apperr.CodePayloadTooLarge)
+	if pub.calls != 0 {
+		t.Fatalf("expected no publish calls, got %d", pub.calls)
+	}
+}
+
+func TestHandleGitLabPayloadTooLarge(t *testing.T) {
+	cfg := config.Config{GitLabWebhookToken: "gl-token"}
+	pub := &stubPublisher{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewWebhookHandler(cfg, pub, logger, nil)
+
+	body := bytes.Repeat([]byte("a"), maxRequestBodyBytes+1)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/gitlab", bytes.NewReader(body))
+	req.Header.Set("X-Gitlab-Token", "gl-token")
+	rr := httptest.NewRecorder()
+
+	h.HandleGitLab(rr, req)
+
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", rr.Code)
+	}
+	assertErrorCode(t, rr.Body.Bytes(), apperr.CodePayloadTooLarge)
+	if pub.calls != 0 {
+		t.Fatalf("expected no publish calls, got %d", pub.calls)
+	}
+}
+
+func TestHandleTeamsPayloadTooLarge(t *testing.T) {
+	cfg := config.Config{TeamsClientState: "teams-state"}
+	pub := &stubPublisher{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewWebhookHandler(cfg, pub, logger, nil)
+
+	body := bytes.Repeat([]byte("a"), maxRequestBodyBytes+1)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/teams", bytes.NewReader(body))
+	req.Header.Set("X-Client-State", "teams-state")
+	rr := httptest.NewRecorder()
+
+	h.HandleTeams(rr, req)
+
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", rr.Code)
+	}
+	assertErrorCode(t, rr.Body.Bytes(), apperr.CodePayloadTooLarge)
+	if pub.calls != 0 {
+		t.Fatalf("expected no publish calls, got %d", pub.calls)
+	}
+}
+
+// An empty body must not panic or publish: it is a valid (if useless) HTTP
+// request, and handlers should answer with the normal validation path.
+func TestHandleEmptyBodyDoesNotPanic(t *testing.T) {
+	cfg := config.Config{
+		SlackSigningSecret:  "slack-secret",
+		GitHubWebhookSecret: "gh-secret",
+		GitLabWebhookToken:  "gl-token",
+		TeamsClientState:    "teams-state",
+	}
+	pub := &stubPublisher{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := NewWebhookHandler(cfg, pub, logger, nil)
+
+	cases := []struct {
+		name    string
+		handler func(http.ResponseWriter, *http.Request)
+		path    string
+		headers map[string]string
+	}{
+		{
+			name:    "slack",
+			handler: h.HandleSlack,
+			path:    "/webhooks/slack",
+			headers: map[string]string{
+				"X-Slack-Request-Timestamp": fmt.Sprintf("%d", time.Now().Unix()),
+				"X-Slack-Signature":         slackSig("slack-secret", fmt.Sprintf("%d", time.Now().Unix()), ""),
+			},
+		},
+		{
+			name:    "github",
+			handler: h.HandleGitHub,
+			path:    "/webhooks/github",
+			headers: map[string]string{"X-Hub-Signature-256": githubSig("gh-secret", nil)},
+		},
+		{
+			name:    "gitlab",
+			handler: h.HandleGitLab,
+			path:    "/webhooks/gitlab",
+			headers: map[string]string{"X-Gitlab-Token": "gl-token"},
+		},
+		{
+			name:    "teams",
+			handler: h.HandleTeams,
+			path:    "/webhooks/teams",
+			headers: map[string]string{"X-Client-State": "teams-state"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(nil))
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rr := httptest.NewRecorder()
+			assert.NotPanics(t, func() { tc.handler(rr, req) })
+			// Empty body is not a valid webhook payload: expect a client
+			// error (400/422) or accepted-noop, never a 5xx panic path.
+			if rr.Code >= http.StatusInternalServerError {
+				t.Fatalf("expected client error for empty body, got %d", rr.Code)
+			}
+		})
 	}
 }
 

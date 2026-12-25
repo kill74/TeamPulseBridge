@@ -677,9 +677,22 @@ func run() int {
 		"events/replay":         admin.ReplayFailedEvent,
 	}
 
+	// Replay and flag mutation are state-changing: register them POST-only
+	// (the handlers also reject non-POST defensively) so a stray GET can
+	// never trigger a replay through caches, proxies, or link prefetchers.
+	// FeatureFlags serves GET (list) and POST (update) on the same path.
+	postOnlyAdminHandlers := map[string]bool{
+		"events/replay":       true,
+		"events/replay/batch": true,
+	}
+
 	for path, handler := range adminHandlers {
+		if postOnlyAdminHandlers[path] {
+			webhookMux.HandleFunc("POST /admin/"+path, handler)
+			continue
+		}
 		webhookMux.HandleFunc("GET /admin/"+path, handler)
-		if strings.HasPrefix(path, "flags") || strings.HasPrefix(path, "events/replay") {
+		if path == "flags" {
 			webhookMux.HandleFunc("POST /admin/"+path, handler)
 		}
 	}

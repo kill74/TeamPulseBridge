@@ -256,6 +256,50 @@ func TestScheduler_ProcessRetriesRecoversPanic(t *testing.T) {
 	assert.Equal(t, 0, store.events[0].RetryCount)
 }
 
+type cancelledPublisher struct{}
+
+func (cancelledPublisher) Publish(ctx context.Context, _ string, _ []byte, _ map[string]string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (cancelledPublisher) Close() error                        { return nil }
+func (cancelledPublisher) HealthCheck(_ context.Context) error { return nil }
+
+// A tick whose context is cancelled (deadline expiry or shutdown) must not
+// burn the event's retry budget: the publish never actually reached the
+// downstream, so counting the failure would eventually delete the event
+// after maxRetries cancellations.
+func TestScheduler_ContextCancellationDoesNotBurnRetryBudget(t *testing.T) {
+	store := &mockStore{
+		events: []failstore.FailedEvent{
+			{
+				EventID:    "event-cancel",
+				Source:     "github",
+				Body:       []byte(`{"id":1}`),
+				FailedAt:   time.Now().Add(-1 * time.Hour),
+				RetryCount: 0,
+			},
+		},
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := NewScheduler(store, cancelledPublisher{}, logger, SchedulerOptions{
+		MaxRetries: 3,
+		Interval:   time.Millisecond,
+		Workers:    1,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // publish sees an already-cancelled ctx
+
+	s.processRetries(ctx)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	require.Len(t, store.events, 1)
+	assert.Equal(t, 0, store.events[0].RetryCount, "cancelled publish must not increment retry count")
+}
+
 func TestScheduler_Stop(t *testing.T) {
 	store := &mockStore{}
 	pub := &mockPublisher{}

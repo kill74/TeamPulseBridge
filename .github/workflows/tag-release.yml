@@ -44,8 +44,9 @@ jobs:
 
       - name: Validate version format
         shell: bash
+        env:
+          VERSION: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
           if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid SemVer tag: $VERSION"
             exit 1
@@ -129,37 +130,47 @@ jobs:
 
       - name: Validate release checklist gates
         shell: bash
+        env:
+          CHECKLIST_RISK_REVIEWED: ${{ github.event.inputs.checklist_risk_reviewed }}
+          CHECKLIST_ROLLBACK_READY: ${{ github.event.inputs.checklist_rollback_ready }}
+          CHECKLIST_MONITORING_READY: ${{ github.event.inputs.checklist_monitoring_ready }}
         run: |
-          if [[ "${{ github.event.inputs.checklist_risk_reviewed }}" != "true" ]]; then
+          if [[ "$CHECKLIST_RISK_REVIEWED" != "true" ]]; then
             echo "Checklist gate failed: risk review must be completed"
             exit 1
           fi
-          if [[ "${{ github.event.inputs.checklist_rollback_ready }}" != "true" ]]; then
+          if [[ "$CHECKLIST_ROLLBACK_READY" != "true" ]]; then
             echo "Checklist gate failed: rollback readiness must be confirmed"
             exit 1
           fi
-          if [[ "${{ github.event.inputs.checklist_monitoring_ready }}" != "true" ]]; then
+          if [[ "$CHECKLIST_MONITORING_READY" != "true" ]]; then
             echo "Checklist gate failed: monitoring and verification readiness must be confirmed"
             exit 1
           fi
 
       - name: Publish checklist summary
         shell: bash
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+          CHECKLIST_RISK_REVIEWED: ${{ github.event.inputs.checklist_risk_reviewed }}
+          CHECKLIST_ROLLBACK_READY: ${{ github.event.inputs.checklist_rollback_ready }}
+          CHECKLIST_MONITORING_READY: ${{ github.event.inputs.checklist_monitoring_ready }}
         run: |
           {
             echo "## Release Checklist Validation"
             echo
-            echo "- Version: ${{ github.event.inputs.version }}"
+            echo "- Version: $VERSION"
             echo "- Automated workflow gates: validated against the current default branch head"
-            echo "- Risk reviewed: ${{ github.event.inputs.checklist_risk_reviewed }}"
-            echo "- Rollback ready: ${{ github.event.inputs.checklist_rollback_ready }}"
-            echo "- Monitoring ready: ${{ github.event.inputs.checklist_monitoring_ready }}"
+            echo "- Risk reviewed: $CHECKLIST_RISK_REVIEWED"
+            echo "- Rollback ready: $CHECKLIST_ROLLBACK_READY"
+            echo "- Monitoring ready: $CHECKLIST_MONITORING_READY"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Ensure tag does not exist
         shell: bash
+        env:
+          VERSION: ${{ github.event.inputs.version }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
           if git rev-parse "$VERSION" >/dev/null 2>&1; then
             echo "Tag already exists: $VERSION"
             exit 1
@@ -172,13 +183,14 @@ jobs:
         shell: bash
         env:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          VERSION: ${{ github.event.inputs.version }}
+          REPO: ${{ github.repository }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$VERSION" -m "Release $VERSION"
           if [ -n "$RELEASE_TOKEN" ]; then
-            git push "https://x-access-token:${RELEASE_TOKEN}@github.com/${{ github.repository }}.git" "$VERSION"
+            git push "https://x-access-token:${RELEASE_TOKEN}@github.com/${REPO}.git" "$VERSION"
           else
             git push origin "$VERSION"
           fi

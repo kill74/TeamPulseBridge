@@ -47,6 +47,7 @@ coverage.txt
 cover.out
 cpu.prof
 mem.prof
+.gocache/
 
 # ------------------------------
 # Python / MkDocs

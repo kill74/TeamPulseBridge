@@ -154,6 +154,10 @@ func RequireAdminJWT(cfg JWTConfig) Middleware {
 			jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 			jwt.WithIssuer(cfg.Issuer),
 			jwt.WithAudience(cfg.Audience),
+			// Require an explicit exp claim: golang-jwt only validates exp
+			// when present, so without this a token minted without exp (or
+			// with a distant one) would be valid forever.
+			jwt.WithExpirationRequired(),
 		)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !isAdminPath(r.URL.Path) {

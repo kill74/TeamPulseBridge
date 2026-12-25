@@ -427,6 +427,36 @@ func TestAdminFailedEventsIncludesOperationalSummary(t *testing.T) {
 	}
 }
 
+func TestAdminReplayFailedEventRejectsNonPOST(t *testing.T) {
+	store := &adminStoreStub{
+		events: map[string]failstore.FailedEvent{
+			"evt_1": {
+				EventID: "evt_1",
+				Source:  "github",
+				Body:    json.RawMessage(`{"action":"opened"}`),
+			},
+		},
+	}
+	pub := &adminPublisherStub{}
+	h := NewAdminHandlerWithDependencies(config.Config{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), store, &adminAuditStub{}, &adminSecurityAuditStub{}, nil)
+
+	// A GET with a replay body must never trigger a replay.
+	req := httptest.NewRequest(http.MethodGet, "/admin/events/replay", bytes.NewBufferString(`{"event_id":"evt_1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.ReplayFailedEvent(rr, req)
+
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET replay, got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Allow"); got != http.MethodPost {
+		t.Fatalf("expected Allow: POST, got %q", got)
+	}
+	if pub.calls != 0 {
+		t.Fatalf("expected no publish calls on rejected GET, got %d", pub.calls)
+	}
+}
+
 func TestAdminReplayFailedEventDryRun(t *testing.T) {
 	store := &adminStoreStub{
 		events: map[string]failstore.FailedEvent{

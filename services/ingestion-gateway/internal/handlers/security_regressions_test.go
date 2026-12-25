@@ -77,7 +77,7 @@ func TestReplayActorIgnoresSpoofedHeaders(t *testing.T) {
 	req.Header.Set("X-Operator", "spoofed-admin")
 	req.Header.Set("X-User", "spoofed-user")
 
-	if got := replayActorFromRequest(req, "test-secret"); got != "ip:203.0.113.7" {
+	if got := replayActorFromRequest(req, "test-secret", "", ""); got != "ip:203.0.113.7" {
 		t.Fatalf("expected ip fallback, got %q", got)
 	}
 }
@@ -91,7 +91,7 @@ func TestReplayActorUsesVerifiedJWTClaimsOverSpoofedHeaders(t *testing.T) {
 	req.Header.Set("X-Operator", "spoofed-admin")
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	if got := replayActorFromRequest(req, secret); got != "dev@example.com" {
+	if got := replayActorFromRequest(req, secret, "", ""); got != "dev@example.com" {
 		t.Fatalf("expected JWT email claim, got %q", got)
 	}
 }
@@ -104,8 +104,33 @@ func TestReplayActorIgnoresForgedJWTAndSpoofedHeaders(t *testing.T) {
 	req.Header.Set("X-Operator", "spoofed-admin")
 	req.Header.Set("Authorization", "Bearer "+forged)
 
-	if got := replayActorFromRequest(req, "test-secret-for-actor-test-32-chars"); got != "ip:203.0.113.7" {
+	if got := replayActorFromRequest(req, "test-secret-for-actor-test-32-chars", "", ""); got != "ip:203.0.113.7" {
 		t.Fatalf("expected ip fallback for forged token, got %q", got)
+	}
+}
+
+func TestReplayActorRejectsTokenWithWrongIssuerOrAudience(t *testing.T) {
+	const secret = "test-secret-for-actor-test-32-chars"
+	token := signedAdminToken(t, secret, jwt.MapClaims{
+		"sub":   "user-1",
+		"iss":   "other-issuer",
+		"aud":   "other-audience",
+		"email": "dev@example.com",
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/events/replay", nil)
+	req.RemoteAddr = "203.0.113.7:1234"
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	// A token minted for another service (same secret, foreign iss/aud)
+	// must not be attributed as a trusted audit actor.
+	if got := replayActorFromRequest(req, secret, "teampulse", "ops"); got != "ip:203.0.113.7" {
+		t.Fatalf("expected ip fallback for foreign iss/aud token, got %q", got)
+	}
+
+	// With matching iss/aud the same token is attributed.
+	if got := replayActorFromRequest(req, secret, "other-issuer", "other-audience"); got != "dev@example.com" {
+		t.Fatalf("expected JWT email claim for matching iss/aud, got %q", got)
 	}
 }
 
