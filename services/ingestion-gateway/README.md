@@ -320,7 +320,7 @@ If you are running this somewhere shared or production-like, these defaults are 
 - prefer `QUEUE_BACKEND=pubsub` for durability
 - `QUEUE_WORKERS=16` and `PUBSUB_PUBLISH_GOROUTINES=16` are tuned together; raise both for higher publish throughput (see `docs/performance.md`)
 - keep `QUEUE_BULKHEAD_ENABLED=true` (default) to isolate noisy providers behind per-source queue buffers (`QUEUE_BULKHEAD_MAX_SOURCES=8`)
-- Pub/Sub bundling (`PUBSUB_BATCH_DELAY_MS=20`, `COUNT=500`) packs envelopes per RPC; flow-control `signal_error/2000/100MiB` fails fast with `Retry-After` instead of OOMing
+- Pub/Sub bundling (`PUBSUB_BATCH_DELAY_MS=5`, `COUNT=128`) packs envelopes per RPC; flow-control `signal_error/2000/100MiB` fails fast with `Retry-After` instead of OOMing
 - PII scrubbing runs in queue workers (`PII_SCRUB_ASYNC=true`, `PII_MAX_SCRUB_BYTES=256KiB`) so the hot path only enqueues
 - use `RATE_LIMIT_BACKEND=redis` when multiple gateway replicas need shared rate-limit counters (`REDIS_POOL_SIZE=32`, `REDIS_IO_TIMEOUT_MS=100`); opt in to single-RTT `RATE_LIMIT_COMBINED=true` + `REDIS_CLUSTER_ADDRS` for 1 Lua (general+source+dedup)
 - envelopes use no-copy publish + `body_hash/event_id` attrs so event-store skips SHA recompute; `CopyFromEvents` for backfills, `SaveBatch` for live

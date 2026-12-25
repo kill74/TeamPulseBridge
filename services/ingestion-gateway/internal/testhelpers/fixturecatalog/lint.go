@@ -14,17 +14,17 @@ var (
 )
 
 type ProviderCoverage struct {
-	Fixtures   int
-	Families   int
+	Fixtures    int
+	Families    int
 	Publishable int
 }
 
 type CatalogCoverageSummary struct {
 	TotalFixtures int
-	Publishable    int
-	Providers      int
-	Families       int
-	ByProvider     map[string]ProviderCoverage
+	Publishable   int
+	Providers     int
+	Families      int
+	ByProvider    map[string]ProviderCoverage
 }
 
 func (c Catalog) CoverageSummary() CatalogCoverageSummary {

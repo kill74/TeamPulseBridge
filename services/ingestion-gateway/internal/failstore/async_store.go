@@ -101,6 +101,10 @@ func (a *AsyncStore) persist(req asyncSaveReq) {
 	persistCtx, cancel := context.WithTimeout(persistCtx, 10*time.Second)
 	defer cancel()
 	rec, err := a.inner.Save(persistCtx, req.in)
+	// Fire-and-forget requests carry no result channel.
+	if req.result == nil {
+		return
+	}
 	// Non-blocking reply; request may have gone away.
 	select {
 	case req.result <- asyncSaveResult{record: rec, err: err}:
@@ -176,6 +180,39 @@ func (a *AsyncStore) Save(ctx context.Context, in SaveInput) (FailedEvent, error
 		a.dropped.Add(1)
 		a.mu.RUnlock()
 		return FailedEvent{}, fmt.Errorf("%w: failed-event %s/%s", ErrAsyncDropped, in.Source, in.EventID)
+	}
+}
+
+// SaveAsync enqueues the record without waiting for the worker to persist
+// it, for callers on latency-sensitive paths (webhook error responses)
+// where blocking on fsync/DB writes would amplify overload. Worker-side
+// failures are surfaced through the dropped counter and the wrapped
+// store's own logging; unlike Save there is no per-call result channel.
+// Returns false when the queue is full (record dropped, counted).
+func (a *AsyncStore) SaveAsync(ctx context.Context, in SaveInput) bool {
+	if storeutil.IsNil(a) || storeutil.IsNil(a.inner) {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req := asyncSaveReq{ctx: ctx, in: in}
+	a.mu.RLock()
+	if a.closed.Load() {
+		a.mu.RUnlock()
+		// Store is shutting down: persist synchronously so the record is
+		// not silently lost during the drain window.
+		_, err := a.inner.Save(ctx, in)
+		return err == nil
+	}
+	select {
+	case a.ch <- req:
+		a.mu.RUnlock()
+		return true
+	default:
+		a.dropped.Add(1)
+		a.mu.RUnlock()
+		return false
 	}
 }
 

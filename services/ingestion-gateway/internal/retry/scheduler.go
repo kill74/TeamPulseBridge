@@ -2,6 +2,7 @@ package retry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -226,7 +227,8 @@ func (s *Scheduler) retryEvent(ctx context.Context, event failstore.FailedEvent)
 		s.onRetry(ctx, event.Source, success, nextRetries)
 	}
 
-	if success {
+	switch {
+	case success:
 		s.logger.Info("event retried successfully, removing from store",
 			"event_id", event.EventID,
 			"source", event.Source,
@@ -238,7 +240,18 @@ func (s *Scheduler) retryEvent(ctx context.Context, event failstore.FailedEvent)
 				"error", delErr,
 			)
 		}
-	} else {
+	case isContextCancellation(err):
+		// The tick deadline (or shutdown) cancelled the publish; the event
+		// never actually failed. Do not burn retry budget for it, otherwise
+		// events get deleted after maxRetries cancellations without ever
+		// reaching the publisher.
+		s.logger.Warn("event retry cancelled, keeping event for next tick",
+			"event_id", event.EventID,
+			"source", event.Source,
+			"attempt", nextRetries,
+			"error", err,
+		)
+	default:
 		s.logger.Warn("event retry failed, updating retry count",
 			"event_id", event.EventID,
 			"source", event.Source,
@@ -252,6 +265,14 @@ func (s *Scheduler) retryEvent(ctx context.Context, event failstore.FailedEvent)
 			)
 		}
 	}
+}
+
+// isContextCancellation reports whether err is a cancellation/deadline
+// artifact of the scheduler's own tick context rather than a genuine
+// publish failure. Publishers may wrap the context error, so unwrap the
+// chain before comparing.
+func isContextCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *Scheduler) calculateBackoff(retryCount int, baseInterval time.Duration) time.Duration {

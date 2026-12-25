@@ -158,6 +158,35 @@ func TestRequireAdminCIDRAllowlist_TrustsXFFFromTrustedProxy(t *testing.T) {
 	}
 }
 
+func TestRequireAdminJWT_RejectsTokenWithoutExpiration(t *testing.T) {
+	cfg := JWTConfig{Enabled: true, Issuer: "teampulse", Audience: "ops", Secret: "secret"}
+	h := RequireAdminJWT(cfg)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Mint a token with no exp claim: it must be rejected, otherwise it is
+	// valid forever.
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"iss": cfg.Issuer,
+		"aud": cfg.Audience,
+		"iat": time.Now().Unix(),
+	})
+	s, err := token.SignedString([]byte(cfg.Secret))
+	if err != nil {
+		t.Fatalf("failed to sign token: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/configz", nil)
+	req.Header.Set("Authorization", "Bearer "+s)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for token without exp, got %d", rr.Code)
+	}
+	assertErrorCode(t, rr, apperr.CodeInvalidToken)
+}
+
 func mintToken(t *testing.T, cfg JWTConfig) string {
 	t.Helper()
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{

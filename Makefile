@@ -146,7 +146,11 @@ fuzz:
 fuzz-ci:
 	cd services/ingestion-gateway && go test -fuzz=Fuzz -fuzztime=5m ./internal/queue ./internal/config
 
-verify: fmt lint vet test race
+verify: fmt-check lint vet test race
+
+fmt-check:
+	@out=$$(cd services/ingestion-gateway && gofmt -l ./cmd ./internal); \
+	if [ -n "$$out" ]; then echo "gofmt needed: run 'make fmt'"; echo "$$out"; exit 1; fi
 
 # Mirrors .github/workflows/ci.yml: tidy guard, -race -count=1 tests with the
 # same 40% coverage gate, vet, pinned-config lint, and govulncheck.

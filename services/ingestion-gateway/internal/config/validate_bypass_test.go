@@ -1,6 +1,9 @@
 package config
 
 import (
+	"os"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -77,5 +80,53 @@ func TestLoadFromMapDefaultsMatchEnvDefaults(t *testing.T) {
 	}
 	if cfg.HTTPMaxInflight != 512 {
 		t.Fatalf("HTTP_MAX_INFLIGHT default = %d, want 512", cfg.HTTPMaxInflight)
+	}
+}
+
+// TestLoadFromEnvMatchesLoadFromMapDefaults guards against the two config
+// loaders drifting apart: LoadFromEnv boots the server from the process
+// environment, while the config-file watcher reloads via LoadFromMap. A
+// field whose default differs between the two produces different behavior
+// for the same deployment depending on how it was configured.
+func TestLoadFromEnvMatchesLoadFromMapDefaults(t *testing.T) {
+	// Run in a clean environment so both loaders see the same (unset) state.
+	// Scrub every env key either loader consults, including ones set by the
+	// test runner or the developer shell.
+	for _, key := range os.Environ() {
+		name := key
+		if idx := strings.IndexByte(key, '='); idx >= 0 {
+			name = key[:idx]
+		}
+		if strings.HasPrefix(name, "QUEUE_") || strings.HasPrefix(name, "PUBSUB_") ||
+			strings.HasPrefix(name, "REDIS_") || strings.HasPrefix(name, "RETRY_") ||
+			strings.HasPrefix(name, "RATE_LIMIT_") || strings.HasPrefix(name, "HTTP_") ||
+			strings.HasPrefix(name, "ADMIN_") || strings.HasPrefix(name, "CHAOS_") ||
+			strings.HasPrefix(name, "PII_") || strings.HasPrefix(name, "DEDUP_") ||
+			strings.HasPrefix(name, "SOURCE_") || strings.HasPrefix(name, "SCHEMA_") ||
+			strings.HasPrefix(name, "FAILED_EVENT_") || strings.HasPrefix(name, "REPLAY_AUDIT_") ||
+			strings.HasPrefix(name, "SECURITY_AUDIT_") || strings.HasPrefix(name, "CIRCUIT_BREAKER_") ||
+			strings.HasPrefix(name, "OTEL_") || strings.HasPrefix(name, "UI_") ||
+			name == "ENVIRONMENT" || name == "PORT" || name == "DATABASE_URL" ||
+			name == "LOG_LEVEL" || name == "TRUSTED_PROXY_CIDRS" ||
+			name == "SLACK_SIGNING_SECRET" || name == "GITHUB_WEBHOOK_SECRET" ||
+			name == "GITLAB_WEBHOOK_TOKEN" || name == "TEAMS_CLIENT_STATE" {
+			t.Setenv(name, "")
+		}
+	}
+
+	fromEnv := LoadFromEnv()
+	fromMap := LoadFromMap(map[string]string{})
+
+	envVal := reflect.ValueOf(fromEnv)
+	mapVal := reflect.ValueOf(fromMap)
+	for i := 0; i < envVal.NumField(); i++ {
+		field := envVal.Type().Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		if !reflect.DeepEqual(envVal.Field(i).Interface(), mapVal.Field(i).Interface()) {
+			t.Errorf("field %s differs between LoadFromEnv (%v) and LoadFromMap (%v)",
+				field.Name, envVal.Field(i).Interface(), mapVal.Field(i).Interface())
+		}
 	}
 }

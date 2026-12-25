@@ -54,8 +54,9 @@ func TestPubSubPublisherIntegration(t *testing.T) {
 	defer cancel()
 
 	// Create client
-	client, err := pubsubtest.NewPubSubClient(ctx, cfg)
+	client, restoreEnv, err := pubsubtest.NewPubSubClient(ctx, cfg)
 	require.NoError(t, err, "failed to create Pub/Sub client")
+	t.Cleanup(restoreEnv)
 	t.Cleanup(func() {
 		assert.NoError(t, client.Close())
 	})
@@ -292,8 +293,9 @@ func TestAsyncPublisherWithPubSub(t *testing.T) {
 	defer cancel()
 
 	// Create client
-	client, err := pubsubtest.NewPubSubClient(ctx, cfg)
+	client, restoreEnv, err := pubsubtest.NewPubSubClient(ctx, cfg)
 	require.NoError(t, err, "failed to create Pub/Sub client")
+	t.Cleanup(restoreEnv)
 	t.Cleanup(func() {
 		assert.NoError(t, client.Close())
 	})
@@ -382,8 +384,9 @@ func TestPubSubPublisherWithoutTopic(t *testing.T) {
 	defer cancel()
 
 	// Create client
-	client, err := pubsubtest.NewPubSubClient(ctx, cfg)
+	client, restoreEnv, err := pubsubtest.NewPubSubClient(ctx, cfg)
 	require.NoError(t, err, "failed to create Pub/Sub client")
+	t.Cleanup(restoreEnv)
 	t.Cleanup(func() {
 		assert.NoError(t, client.Close())
 	})

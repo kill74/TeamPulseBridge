@@ -5,7 +5,7 @@ services:
     container_name: teampulse-pubsub-emulator
     command: gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
     ports:
-      - "8085:8085"
+      - "127.0.0.1:8085:8085"
     environment:
       PUBSUB_PROJECT_ID: test-project
     healthcheck:

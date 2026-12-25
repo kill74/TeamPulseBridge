@@ -28,19 +28,33 @@ func DefaultEmulatorConfig() EmulatorConfig {
 }
 
 // NewPubSubClient creates a client connected to the Pub/Sub emulator.
-// It sets the PUBSUB_EMULATOR_HOST environment variable as required by the GCP SDK.
-func NewPubSubClient(ctx context.Context, cfg EmulatorConfig) (*pubsub.Client, error) {
-	// Set emulator host for SDK
+// It sets the PUBSUB_EMULATOR_HOST environment variable as required by the
+// GCP SDK, and restores the previous value when the returned cleanup
+// function is called (register it with t.Cleanup) so the mutation does not
+// leak into other tests in the same package.
+func NewPubSubClient(ctx context.Context, cfg EmulatorConfig) (*pubsub.Client, func(), error) {
+	noop := func() {}
+	// Set emulator host for SDK; remember any previous value so callers can
+	// restore it (os.Unsetenv is not enough when the var was already set).
+	prev, hadPrev := os.LookupEnv("PUBSUB_EMULATOR_HOST")
 	if err := os.Setenv("PUBSUB_EMULATOR_HOST", cfg.HostPort); err != nil {
-		return nil, fmt.Errorf("failed to set PUBSUB_EMULATOR_HOST: %w", err)
+		return nil, noop, fmt.Errorf("failed to set PUBSUB_EMULATOR_HOST: %w", err)
+	}
+	restore := func() {
+		if hadPrev {
+			_ = os.Setenv("PUBSUB_EMULATOR_HOST", prev)
+		} else {
+			_ = os.Unsetenv("PUBSUB_EMULATOR_HOST")
+		}
 	}
 
 	client, err := pubsub.NewClient(ctx, cfg.ProjectID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create Pub/Sub client: %w", err)
+		restore()
+		return nil, noop, fmt.Errorf("failed to create Pub/Sub client: %w", err)
 	}
 
-	return client, nil
+	return client, restore, nil
 }
 
 // CreateTopic creates a topic in the emulator, creating it if it doesn't exist.

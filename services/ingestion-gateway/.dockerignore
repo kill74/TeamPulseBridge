@@ -8,6 +8,7 @@ bin
 .idea
 .env
 .env.*
+.gocache
 data/
 *.key
 *.pem
